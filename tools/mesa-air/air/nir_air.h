@@ -261,7 +261,8 @@ struct air_shader_info {
    /* The `[[stage_in]]` members of a vertex function, in the order AIR lists
     * them (which is the order of the entry point's parameters and NOT the
     * order of the attribute indices: QuartzCore's std_vert0_lpf declares
-    * 0, 1, 3). Empty for every other stage, and empty for a vertex shader that
+    * 0, 1, 3) -- and of a compute kernel (air_to_nir_options.stage_in; their
+    * driver_location is ~0u, nothing is fetched). Empty for every other stage, and empty for a vertex shader that
     * reads its vertices out of a buffer indexed by air.vertex_id -- Apple's
     * three in the GL renderer and twenty-five of QuartzCore's thirty-nine.
     */
@@ -348,6 +349,29 @@ struct air_constant_value {
    bool undefined;
 };
 
+/* A compute kernel's `[[stage_in]]`: Metal's MTLStageInputOutputDescriptor, which
+ * is the PIPELINE's (MTLComputePipelineDescriptor.stageInputDescriptor) and nowhere
+ * in the module. A kernel has no vertex fetch, so the frontend turns each stage-in
+ * member into SSBO loads at the Metal buffer index the descriptor names, with the
+ * format conversion done in the shader: the pipeline is specialised with this when
+ * it is made, as Metal itself does (the descriptor is copied into the pipeline and
+ * cannot change after). Indexed by Metal's own numbers, like rwa_vertex_attribute:
+ * attribute[n] is [[attribute(n)]], layout[k] buffer index k. Values are Metal's
+ * enums: format MTLAttributeFormat (0 = not configured), step_function
+ * MTLStepFunction (Constant 0, ThreadPositionInGridX 5, ..Y 6, ..XIndexed 7,
+ * ..YIndexed 8), index_type MTLIndexType (UInt16 0, UInt32 1). */
+#define AIR_MAX_STAGE_IN 31
+struct air_stage_in {
+   struct {
+      unsigned format, offset, buffer_index;
+   } attribute[AIR_MAX_STAGE_IN];
+   struct {
+      unsigned stride, step_function, step_rate; /* step_rate 0 reads as 1 */
+   } layout[AIR_MAX_STAGE_IN];
+   unsigned index_type;
+   unsigned index_buffer_index;
+};
+
 struct air_to_nir_options {
    const struct air_constant_value *constants;
    unsigned num_constants;
@@ -362,6 +386,10 @@ struct air_to_nir_options {
     * entry point of the corpus and is counted separately.
     */
    bool library_wrapper;
+
+   /* The compute pipeline's stage-input descriptor, or NULL: a kernel with a
+    * `[[stage_in]]` argument is then refused by name. Appended. */
+   const struct air_stage_in *stage_in;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

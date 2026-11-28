@@ -1,0 +1,47 @@
+panfrost: Bifrost v6 swizzle lowering and FREXPM negate (more AIR shaders).
+
+Measured with the host panfrost + noop drm-shim build (PAN_GPU_ID=6000) over our iOS 16.7
+corpus, on top of 0106: 2192 -> 2207 of 2224 translated entry points compile, none lost
+(clearFragment01 and AV1SW BlitLumaKernel_Uint still compile). Both are Bifrost encoding
+limits that GL does not reach; Valhall (arch >= 9) code generation is unchanged:
+- bi_lower_swizzle.c: a source swizzle the consumer cannot take is lowered to a SWZ; the
+  SWZ was chosen by the consumer's size (8-bit -> SWZ.v4i8, else SWZ.v2i16). SWZ.v2i16
+  encodes only h00/h10/h11 and SWZ.v4i8 only the byte swizzles, so a 16-bit op with a byte
+  swizzle or an 8-bit op with h00 hit the packer asserts. On arch <= 8 the SWZ is chosen by
+  the swizzle. (9: bi_pack_add_swz_v2i16 "swz0 < 4", bi_pack_add_swz_v4i8 "swz0 < 8")
+- bi_opt_mod_props.c: fneg was folded into any FREXPM source, but Bifrost's FREXPM.f32 /
+  .v2f16 carry neg0 only in the .log form; the plain and .sqrt forms (frcp / frsq
+  lowering, frexp) have no neg bit. Fold only into .log on arch <= 8, as FREXPE already
+  refuses fneg. (6: bi_pack_{add,fma}_frexpm_f32 "No matching state found")
+
+--- a/src/panfrost/compiler/bi_lower_swizzle.c
++++ b/src/panfrost/compiler/bi_lower_swizzle.c
+@@ -177,6 +177,14 @@
+                (bi_opcode_props[ins->op].size == BI_SIZE_32 &&
+                 ins->src[src].swizzle >= BI_SWIZZLE_B0000);
+ 
++   /* Bifrost (v6/v7): SWZ.v2i16 only encodes h00/h10/h11 and SWZ.v4i8 only
++    * the byte swizzles, so pick the SWZ by the swizzle itself, not by the
++    * consumer's size (AIR kernels reach 16-bit ops with byte swizzles and
++    * 8-bit ops with half swizzles). A swizzle is a byte pattern either way,
++    * so the SWZ computes the same value. Valhall is unchanged. */
++   if (ctx->arch <= 8)
++      is_8 = ins->src[src].swizzle >= BI_SWIZZLE_B0000;
++
+    bi_index orig = ins->src[src];
+    bi_index stripped = bi_replace_index(bi_null(), orig);
+    stripped.swizzle = ins->src[src].swizzle;
+--- a/src/panfrost/compiler/bi_opt_mod_props.c
++++ b/src/panfrost/compiler/bi_opt_mod_props.c
+@@ -78,6 +78,11 @@
+    case BI_OPCODE_FLOG_TABLE_F32:
+       /* TODO: Need to check mode */
+       return false;
++   case BI_OPCODE_FREXPM_F32:
++   case BI_OPCODE_FREXPM_V2F16:
++      /* Bifrost encodes neg0 on FREXPM only in the .log form (plain and
++       * .sqrt have no neg bit: "No matching state found"). */
++      return arch >= 9 || I->log;
+    default:
+       return bi_opcode_props[I->op].neg & BITFIELD_BIT(s);
+    }

@@ -3427,6 +3427,15 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
                    const char *entry, struct rwa_compute_info *info,
                    char *why, size_t why_size)
 {
+   return rwa_compute_create_stage_in(device, bitcode, size, entry, NULL, info, why,
+                                      why_size);
+}
+
+struct rwa_compute *
+rwa_compute_create_stage_in(struct rwa_device *device, const void *bitcode, size_t size,
+                            const char *entry, const struct rwa_stage_in *stage_in,
+                            struct rwa_compute_info *info, char *why, size_t why_size)
+{
    RWA_GUARD();
    if (!bitcode || size < 4) {
       say(why, why_size, "%zu bytes is not a shader module", size);
@@ -3457,9 +3466,28 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
     * frontend does not implement, and a driver asked to make a compute pipeline out of
     * one should be told that rather than handed a wrapper.
     */
+   /* The pipeline's stage-input descriptor, copied field by field into the
+    * frontend's own struct (same shape, Metal's numbers) so that neither header
+    * includes the other. */
+   struct air_stage_in *si = NULL;
+   if (stage_in) {
+      STATIC_ASSERT(RWA_MAX_STAGE_IN == AIR_MAX_STAGE_IN);
+      si = rzalloc(compute->mem_ctx, struct air_stage_in);
+      for (unsigned i = 0; i < RWA_MAX_STAGE_IN; i++) {
+         si->attribute[i].format = stage_in->attribute[i].format;
+         si->attribute[i].offset = stage_in->attribute[i].offset;
+         si->attribute[i].buffer_index = stage_in->attribute[i].buffer_index;
+         si->layout[i].stride = stage_in->layout[i].stride;
+         si->layout[i].step_function = stage_in->layout[i].step_function;
+         si->layout[i].step_rate = stage_in->layout[i].step_rate;
+      }
+      si->index_type = stage_in->index_type;
+      si->index_buffer_index = stage_in->index_buffer_index;
+   }
    const struct air_to_nir_options options = {
       .constants = constants,
       .num_constants = num_constants,
+      .stage_in = si,
    };
    const char *error;
    compute->nir = air_to_nir(compute->mem_ctx, bitcode, size, entry, &options,

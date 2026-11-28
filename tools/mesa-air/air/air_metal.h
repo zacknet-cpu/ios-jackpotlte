@@ -112,6 +112,51 @@ struct rwa_compute *rwa_compute_create(struct rwa_device *device, const void *bi
 void rwa_compute_destroy(struct rwa_compute *compute);
 
 /*
+ * A KERNEL'S [[stage_in]]: MTLComputePipelineDescriptor.stageInputDescriptor, an
+ * MTLStageInputOutputDescriptor. Like a vertex function's attributes, the format, offset,
+ * stride and buffer of a kernel's stage-in members are nowhere in the module; unlike them
+ * there is no fetch hardware in a dispatch, so the frontend reads each member out of its
+ * buffer with ordinary loads and converts the format itself. The descriptor is the
+ * pipeline's and cannot change after the pipeline is made (Metal copies it), so the shader
+ * is specialised with it here, at creation -- no table at dispatch, no extra binding.
+ *
+ * Indexed by Metal's own numbers, as rwa_vertex_attribute/rwa_vertex_layout are:
+ * attribute[n] is attributes[n] (format MTLAttributeFormat, 0 = not configured), layout[k]
+ * is layouts[k] for buffer index k (step_function MTLStepFunction: Constant 0,
+ * ThreadPositionInGridX 5, ...Y 6, ...XIndexed 7, ...YIndexed 8; step_rate 0 reads as 1);
+ * index_type is MTLIndexType (UInt16 0, UInt32 1) and index_buffer_index the buffer the
+ * ...Indexed steps read. The buffers themselves are bound at dispatch like any other, at
+ * those indices, and rwa_compute_info.buffers counts them.
+ *
+ * rwa_compute_create is this with stage_in NULL: a kernel that declares [[stage_in]] is
+ * then refused by name. Not handled (refused or ignored, each by name in stage-in.md): a
+ * stage-in region with a non-zero origin, formats past MTLAttributeFormatHalf.
+ */
+#define RWA_MAX_STAGE_IN 31
+struct rwa_stage_in_attribute {
+	unsigned format;
+	unsigned offset;
+	unsigned buffer_index;
+};
+struct rwa_stage_in_layout {
+	unsigned stride;
+	unsigned step_function;
+	unsigned step_rate;
+};
+struct rwa_stage_in {
+	struct rwa_stage_in_attribute attribute[RWA_MAX_STAGE_IN];
+	struct rwa_stage_in_layout layout[RWA_MAX_STAGE_IN];
+	unsigned index_type;
+	unsigned index_buffer_index;
+};
+struct rwa_compute *rwa_compute_create_stage_in(struct rwa_device *device,
+						const void *bitcode, size_t size,
+						const char *entry,
+						const struct rwa_stage_in *stage_in,
+						struct rwa_compute_info *info,
+						char *why, size_t why_size);
+
+/*
  * A texture. The shape comes from Metal's own descriptor, in Metal's own terms, because that
  * is what a driver has in its hand when newTextureWithDescriptor: is called; translating it
  * into Gallium's terms is this library's job, and a format it cannot translate must be

@@ -1,0 +1,142 @@
+Compile a kernel's [[stage_in]] from the compute pipeline's stageInputDescriptor (P13, 2026-11-28).
+
+Ten of SceneKit's kernels (copy_*, blend_*, skin_LBS, skin_var) read their vertices as
+[[stage_in]]: the members' format, offset, buffer, stride and step are the pipeline's
+MTLStageInputOutputDescriptor, not the module's. libredwoodair now has
+rwa_compute_create_stage_in (tools/mesa-air/air, air_metal.h), which specialises the kernel
+with that descriptor at pipeline creation (the frontend turns each member into buffer loads
+at the descriptor's buffer index). This patch:
+- dlsyms rwa_compute_create_stage_in (optional: an older library keeps the old behaviour);
+- in pipelineForFunction, reads [descriptor stageInputDescriptor] (attributes[0..30]
+  format/offset/bufferIndex, layouts[0..30] stride/stepFunction/stepRate, indexType,
+  indexBufferIndex) and, when any attribute is configured, makes the pipeline through it;
+  otherwise the plain rwa_compute_create exactly as before;
+- rewords the stage-in region warning: the region is still not applied (origin taken as 0).
+The stage-in buffers are ordinary setBuffer: bindings at those indices, already passed by
+the dispatch's buffer table. Compile-only measured on the PC; untested on the phone, and
+this file was not compiled here (no iOS Foundation headers on the PC).
+
+diff -ru a/redwoodmetal.m b/redwoodmetal.m
+--- a/redwoodmetal.m	2026-11-28 16:22:34.143720250 -0500
++++ b/redwoodmetal.m	2026-11-28 16:23:30.752311783 -0500
+@@ -199,6 +199,16 @@
+ struct rwa_vertex_layout {
+ 	unsigned stride, step_function, step_rate;
+ };
++/* jackpotlte 0003: MTLComputePipelineDescriptor.stageInputDescriptor, for a kernel's
++ * [[stage_in]] (air_metal.h, rwa_compute_create_stage_in). Same shape as the vertex
++ * descriptor's two arrays, Metal's numbers: MTLAttributeFormat, MTLStepFunction,
++ * MTLIndexType. */
++#define RWA_MAX_STAGE_IN 31
++struct rwa_stage_in {
++	struct { unsigned format, offset, buffer_index; } attribute[RWA_MAX_STAGE_IN];
++	struct { unsigned stride, step_function, step_rate; } layout[RWA_MAX_STAGE_IN];
++	unsigned index_type, index_buffer_index;
++};
+ /* MTLRenderPipelineColorAttachmentDescriptor's blend half, per colour attachment, as
+  * Metal's own numbers: the library maps MTLBlendFactor, MTLBlendOperation and
+  * MTLColorWriteMask by table and refuses what it cannot serve by name. `write_mask` is
+@@ -494,6 +504,13 @@
+ 					      const char *, struct rwa_compute_info *, char *,
+ 					      size_t);
+ 	void (*compute_destroy)(struct rwa_compute *);
++	/* jackpotlte 0003: optional (NULL in an older library: a stage-in kernel is then
++	 * refused by the library's own sentence, as before) */
++	struct rwa_compute *(*compute_create_stage_in)(struct rwa_device *, const void *,
++						       size_t, const char *,
++						       const struct rwa_stage_in *,
++						       struct rwa_compute_info *, char *,
++						       size_t);
+ 	struct rwa_texture *(*texture_create)(struct rwa_device *,
+ 					      const struct rwa_texture_shape *, char *, size_t);
+ 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+@@ -596,6 +613,8 @@
+ 	*(void **)&mesa.buffer_destroy = dlsym(mesa.handle, "rwa_buffer_destroy");
+ 	*(void **)&mesa.compute_create = dlsym(mesa.handle, "rwa_compute_create");
+ 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
++	*(void **)&mesa.compute_create_stage_in = dlsym(mesa.handle,
++						      "rwa_compute_create_stage_in");
+ 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
+ 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
+ 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
+@@ -4114,9 +4133,57 @@
+ 
+ 	char why[512] = { 0 };
+ 	struct rwa_compute_info info = { 0 };
+-	struct rwa_compute *compute = mesa.compute_create(_mesa, [air bytes], [air length],
+-							  [[function name] UTF8String], &info,
+-							  why, sizeof(why));
++	/* jackpotlte 0003: a kernel's [[stage_in]] is read through the pipeline's
++	 * stageInputDescriptor, which the library specialises the shader with (the
++	 * descriptor is copied into the pipeline and cannot change after). Read only when
++	 * the descriptor has one with at least one configured attribute; otherwise the plain
++	 * call, exactly as before. */
++	struct rwa_stage_in stage_in;
++	BOOL has_stage_in = NO;
++	static SEL stage_input;
++
++	if (stage_input == NULL) {
++		stage_input = sel_getUid("stageInputDescriptor");
++	}
++	memset(&stage_in, 0, sizeof(stage_in));
++	if (descriptor != nil && mesa.compute_create_stage_in != NULL &&
++	    [descriptor respondsToSelector:stage_input]) {
++		MTLStageInputOutputDescriptor *sd =
++		    ((id (*)(id, SEL))objc_msgSend)(descriptor, stage_input);
++
++		for (unsigned i = 0; sd != nil && i < RWA_MAX_STAGE_IN; i++) {
++			MTLAttributeDescriptor *a = [[sd attributes] objectAtIndexedSubscript:i];
++			unsigned format = a != nil ? (unsigned)[a format] : 0;
++
++			if (format == 0) {
++				continue;
++			}
++			stage_in.attribute[i].format = format;
++			stage_in.attribute[i].offset = (unsigned)[a offset];
++			stage_in.attribute[i].buffer_index = (unsigned)[a bufferIndex];
++			has_stage_in = YES;
++		}
++		for (unsigned k = 0; has_stage_in && k < RWA_MAX_STAGE_IN; k++) {
++			MTLBufferLayoutDescriptor *l = [[sd layouts] objectAtIndexedSubscript:k];
++
++			if (l == nil) {
++				continue;
++			}
++			stage_in.layout[k].stride = (unsigned)[l stride];
++			stage_in.layout[k].step_function = (unsigned)[l stepFunction];
++			stage_in.layout[k].step_rate = (unsigned)[l stepRate];
++		}
++		if (has_stage_in) {
++			stage_in.index_type = (unsigned)[sd indexType];
++			stage_in.index_buffer_index = (unsigned)[sd indexBufferIndex];
++		}
++	}
++	struct rwa_compute *compute = has_stage_in
++	    ? mesa.compute_create_stage_in(_mesa, [air bytes], [air length],
++					   [[function name] UTF8String], &stage_in, &info,
++					   why, sizeof(why))
++	    : mesa.compute_create(_mesa, [air bytes], [air length],
++				  [[function name] UTF8String], &info, why, sizeof(why));
+ 	if (compute == NULL) {
+ 		pthread_mutex_lock(&rw_stats_lock);
+ 		rw_stats.compute_refused++;
+@@ -9856,12 +9923,15 @@
+ 	RW_ONCE('W', "ENC", "indirect command buffers are not implemented; the commands in "
+ 		"this one are not executed\n");
+ }
+-/* The stage-in region is for a kernel whose arguments arrive as [[stage_in]] -- the
+- * non-uniform-grid feature. Nothing in the AIR this driver compiles declares one. */
++/* The stage-in region of a kernel whose arguments arrive as [[stage_in]] (jackpotlte
++ * 0003: such kernels now compile, their members read with element index =
++ * thread_position_in_grid, see stage-in.md). The region is not applied: the dispatch
++ * covers the grid it was given, which equals Metal's reading when the region's origin
++ * is zero -- every use seen so far (SceneKit's copy/blend/skin). */
+ - (void)redwoodNoStageIn
+ {
+-	RW_ONCE('W', "ENC", "a kernel stage-in region is not implemented; the dispatch "
+-		"covers the whole grid it was given\n");
++	RW_ONCE('W', "ENC", "a kernel stage-in region is not applied (its origin is taken "
++		"as zero); the dispatch covers the whole grid it was given\n");
+ }
+ - (void)setStageInRegion:(MTLRegion)region
+ {

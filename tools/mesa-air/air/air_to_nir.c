@@ -1197,6 +1197,218 @@ translate_vertex_attribute(struct air_ctx *c, const struct air_md *node, unsigne
    return true;
 }
 
+/* -- a compute kernel's [[stage_in]] -------------------------------------- */
+
+/* MTLAttributeFormat, as far as a kernel's stage-in can read it: components,
+ * bytes per component, and how the bytes become the value. The numbers are
+ * Metal's (they equal MTLVertexFormat's). Packed 10:10:10:2 and BGRA8 are one
+ * 32-bit word each and decoded apart.
+ */
+enum stage_in_kind { SI_UINT, SI_SINT, SI_UNORM, SI_SNORM, SI_HALF, SI_FLOAT,
+                     SI_UNORM1010102, SI_SNORM1010102, SI_BGRA8 };
+static const struct { unsigned char comps, bytes, kind; } stage_in_formats[] = {
+   [1] = {2, 1, SI_UINT},   [2] = {3, 1, SI_UINT},   [3] = {4, 1, SI_UINT},
+   [4] = {2, 1, SI_SINT},   [5] = {3, 1, SI_SINT},   [6] = {4, 1, SI_SINT},
+   [7] = {2, 1, SI_UNORM},  [8] = {3, 1, SI_UNORM},  [9] = {4, 1, SI_UNORM},
+   [10] = {2, 1, SI_SNORM}, [11] = {3, 1, SI_SNORM}, [12] = {4, 1, SI_SNORM},
+   [13] = {2, 2, SI_UINT},  [14] = {3, 2, SI_UINT},  [15] = {4, 2, SI_UINT},
+   [16] = {2, 2, SI_SINT},  [17] = {3, 2, SI_SINT},  [18] = {4, 2, SI_SINT},
+   [19] = {2, 2, SI_UNORM}, [20] = {3, 2, SI_UNORM}, [21] = {4, 2, SI_UNORM},
+   [22] = {2, 2, SI_SNORM}, [23] = {3, 2, SI_SNORM}, [24] = {4, 2, SI_SNORM},
+   [25] = {2, 2, SI_HALF},  [26] = {3, 2, SI_HALF},  [27] = {4, 2, SI_HALF},
+   [28] = {1, 4, SI_FLOAT}, [29] = {2, 4, SI_FLOAT}, [30] = {3, 4, SI_FLOAT},
+   [31] = {4, 4, SI_FLOAT},
+   [32] = {1, 4, SI_SINT},  [33] = {2, 4, SI_SINT},  [34] = {3, 4, SI_SINT},
+   [35] = {4, 4, SI_SINT},
+   [36] = {1, 4, SI_UINT},  [37] = {2, 4, SI_UINT},  [38] = {3, 4, SI_UINT},
+   [39] = {4, 4, SI_UINT},
+   [40] = {4, 4, SI_SNORM1010102}, [41] = {4, 4, SI_UNORM1010102},
+   [42] = {4, 4, SI_BGRA8},
+   [45] = {1, 1, SI_UINT},  [46] = {1, 1, SI_SINT},
+   [47] = {1, 1, SI_UNORM}, [48] = {1, 1, SI_SNORM},
+   [49] = {1, 2, SI_UINT},  [50] = {1, 2, SI_SINT},
+   [51] = {1, 2, SI_UNORM}, [52] = {1, 2, SI_SNORM},
+   [53] = {1, 2, SI_HALF},
+};
+
+static void
+stage_in_buffer(struct air_ctx *c, unsigned index, const struct air_md *node,
+                unsigned param)
+{
+   for (unsigned i = 0; i < c->info->num_resources; i++)
+      if (c->info->resources[i].kind == AIR_RESOURCE_DEVICE_BUFFER &&
+          c->info->resources[i].index == index)
+         return;
+   add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, index, 0, true, false, param, node);
+}
+
+/* The element index this thread fetches from layout `l`. */
+static nir_def *
+stage_in_element(struct air_ctx *c, const struct air_stage_in *si, unsigned l,
+                 const struct air_md *node, unsigned param)
+{
+   unsigned fn = si->layout[l].step_function;
+   unsigned rate = MAX2(si->layout[l].step_rate, 1);
+   if (fn == 0)   /* Constant: every thread reads element 0 */
+      return nir_imm_int(&c->b, 0);
+   if (fn < 5 || fn > 8)
+      return air_error(c, "interface: stage-in buffer %u has step function %u, which "
+                          "is not a compute one", l, fn), NULL;
+   nir_def *gid = load_sysval(c, AIR_SV_THREAD_POS_GRID);
+   nir_def *pos = nir_channel(&c->b, gid, (fn == 6 || fn == 8) ? 1 : 0);
+   if (rate != 1)
+      pos = nir_udiv_imm(&c->b, pos, rate);
+   if (fn <= 6)
+      return pos;
+   /* ...Indexed: the element is the index buffer's entry at that position */
+   bool u16 = si->index_type == 0;
+   stage_in_buffer(c, si->index_buffer_index, node, param);
+   nir_def *e = nir_load_ssbo(&c->b, 1, u16 ? 16 : 32,
+                              nir_imm_int(&c->b, si->index_buffer_index),
+                              nir_imul_imm(&c->b, pos, u16 ? 2 : 4),
+                              .align_mul = u16 ? 2 : 4, .align_offset = 0);
+   return u16 ? nir_u2u32(&c->b, e) : e;
+}
+
+/* Metal's [[stage_in]] on a KERNEL: the same flattened members as a vertex
+ * function's (translate_vertex_attribute), but a compute dispatch has no vertex
+ * fetch, so Bifrost refused the input ("Unsupported shader stage") and ir3 has
+ * nothing to program either. The pipeline's stage-input descriptor
+ * (air_to_nir_options.stage_in) says where each member lives; the member becomes
+ * SSBO loads of its components at buffer[buffer_index] + element * stride +
+ * offset, converted here as the fetch hardware would: missing components read
+ * (0, 0, 0, 1), integer data read into a float member is converted numerically.
+ */
+static bool
+translate_kernel_stage_in(struct air_ctx *c, const struct air_md *node, unsigned param,
+                          const struct air_type *t)
+{
+   const char *name = md_key_str(node, "air.arg_name");
+   const char *tn = md_key_str(node, "air.arg_type_name");
+   int li = md_key(node, "air.location_index");
+   uint64_t index = 0, span = 1;
+   if (li < 0 || !md_int(node, li + 1, &index))
+      return air_error(c, "interface: a kernel stage-in member (%s) with no "
+                          "air.location_index", name ? name : "unnamed");
+   if (md_int(node, li + 2, &span) && span != 1)
+      return air_error(c, "interface: a kernel stage-in member (%s) spanning %u "
+                          "attribute indices", name ? name : "unnamed", (unsigned)span);
+   if (!ret_member_is_number(t))
+      return air_error(c, "interface: a kernel stage-in member (%s) of type %s",
+                       name ? name : "unnamed", tn ? tn : "?");
+   unsigned comps = air_nir_components(t);
+   unsigned bits = air_nir_bit_size(c, t);
+   bool is_float = air_type_is_float(air_type_scalar(t));
+   if (comps > 4 || index >= AIR_MAX_STAGE_IN)
+      return air_error(c, "interface: kernel stage-in member %s (attribute %u, %s)",
+                       name ? name : "unnamed", (unsigned)index, tn ? tn : "?");
+
+   bool used = md_key(node, "air.arg_unused") < 0;
+   add_vertex_attribute(c, node, index, comps, bits, is_float, used, ~0u);
+   if (!used) {
+      c->params[param] = air_val_ssa(c, nir_undef(&c->b, comps, bits));
+      return true;
+   }
+
+   const struct air_stage_in *si = c->options ? c->options->stage_in : NULL;
+   if (!si)
+      return air_error(c, "interface: a compute kernel's [[stage_in]] (%s), which needs "
+                          "the pipeline's stageInputDescriptor and none was given",
+                       name ? name : "unnamed");
+
+   unsigned fmt = si->attribute[index].format;
+   if (fmt == 0) {
+      /* Metal validates a pipeline whose kernel reads an unconfigured
+       * attribute away, so the one legal way here is a member gated by a
+       * function constant that is false for this pipeline (this frontend takes
+       * the constants as zero). Zero then, and said. */
+      air_note(c, "kernel stage-in attribute %u (%s) is not in the stage-input "
+                  "descriptor: it reads as zero", (unsigned)index, name ? name : "unnamed");
+      c->params[param] = air_val_ssa(c, nir_imm_zero(&c->b, comps, bits));
+      return true;
+   }
+   if (fmt >= ARRAY_SIZE(stage_in_formats) || !stage_in_formats[fmt].comps)
+      return air_error(c, "interface: kernel stage-in attribute %u (%s) has "
+                          "MTLAttributeFormat %u, which this frontend does not decode",
+                       (unsigned)index, name ? name : "unnamed", fmt);
+   unsigned buf = si->attribute[index].buffer_index;
+   if (buf >= AIR_MAX_STAGE_IN)
+      return air_error(c, "interface: kernel stage-in attribute %u reads buffer %u",
+                       (unsigned)index, buf);
+
+   nir_def *elem = stage_in_element(c, si, buf, node, param);
+   if (!elem)
+      return false;
+   stage_in_buffer(c, buf, node, param);
+   nir_def *base = nir_iadd_imm(&c->b, nir_imul_imm(&c->b, elem, si->layout[buf].stride),
+                                si->attribute[index].offset);
+   nir_def *binding = nir_imm_int(&c->b, buf);
+
+   unsigned fc = stage_in_formats[fmt].comps, fb = stage_in_formats[fmt].bytes;
+   enum stage_in_kind kind = stage_in_formats[fmt].kind;
+   nir_def *v[4];
+   bool vf; /* v[] is float (else integer, signed when kind == SI_SINT) */
+   if (kind >= SI_UNORM1010102) {
+      nir_def *w = nir_load_ssbo(&c->b, 1, 32, binding, base, .align_mul = 4,
+                                 .align_offset = 0);
+      vf = true;
+      if (kind == SI_BGRA8) {
+         static const unsigned sh[4] = {16, 8, 0, 24};
+         for (unsigned i = 0; i < 4; i++)
+            v[i] = nir_fmul_imm(&c->b, nir_u2f32(&c->b, nir_ubitfield_extract_imm(
+                                   &c->b, w, sh[i], 8)), 1.0 / 255.0);
+      } else {
+         for (unsigned i = 0; i < 4; i++) {
+            unsigned n = i == 3 ? 2 : 10;
+            if (kind == SI_UNORM1010102) {
+               v[i] = nir_fmul_imm(&c->b, nir_u2f32(&c->b, nir_ubitfield_extract_imm(
+                                      &c->b, w, i * 10, n)), 1.0 / ((1u << n) - 1));
+            } else {
+               nir_def *s = nir_i2f32(&c->b, nir_ibitfield_extract(
+                                   &c->b, w, nir_imm_int(&c->b, i * 10), nir_imm_int(&c->b, n)));
+               v[i] = nir_fmax(&c->b, nir_fmul_imm(&c->b, s, 1.0 / ((1u << (n - 1)) - 1)),
+                               nir_imm_float(&c->b, -1.0));
+            }
+         }
+      }
+   } else {
+      vf = kind >= SI_UNORM;
+      for (unsigned i = 0; i < fc; i++) {
+         nir_def *off = nir_iadd_imm(&c->b, base, i * fb);
+         nir_def *x = nir_load_ssbo(&c->b, 1, fb * 8, binding, off, .align_mul = fb,
+                                    .align_offset = 0);
+         double max = (double)((1ull << (fb * 8 - (kind == SI_SNORM))) - 1);
+         switch (kind) {
+         case SI_UINT:  x = nir_u2u32(&c->b, x); break;
+         case SI_SINT:  x = nir_i2i32(&c->b, x); break;
+         case SI_HALF:  x = nir_f2f32(&c->b, x); break;
+         case SI_FLOAT: break;
+         case SI_UNORM: x = nir_fmul_imm(&c->b, nir_u2f32(&c->b, x), 1.0 / max); break;
+         case SI_SNORM:
+            x = nir_fmax(&c->b, nir_fmul_imm(&c->b, nir_i2f32(&c->b, x), 1.0 / max),
+                         nir_imm_float(&c->b, -1.0));
+            break;
+         default: unreachable("packed formats above");
+         }
+         v[i] = x;
+      }
+      for (unsigned i = fc; i < 4; i++)
+         v[i] = (i == 3) ? (vf ? nir_imm_float(&c->b, 1.0) : nir_imm_int(&c->b, 1))
+                         : nir_imm_int(&c->b, 0);
+   }
+
+   for (unsigned i = 0; i < comps; i++) {
+      if (is_float && !vf)
+         v[i] = kind == SI_SINT ? nir_i2f32(&c->b, v[i]) : nir_u2f32(&c->b, v[i]);
+      else if (!is_float && vf)
+         v[i] = nir_f2i32(&c->b, v[i]);
+      if (bits != 32)
+         v[i] = is_float ? nir_f2fN(&c->b, v[i], bits) : nir_u2uN(&c->b, v[i], bits);
+   }
+   c->params[param] = air_val_ssa(c, nir_vec(&c->b, v, comps));
+   return true;
+}
+
 /* -- argument buffers ---------------------------------------------------- */
 
 /* The module's own declaration of a named struct type, by that name.
@@ -1930,6 +2142,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        */
       if (c->nir->info.stage == MESA_SHADER_VERTEX)
          return translate_vertex_attribute(c, node, param, t);
+      if (c->nir->info.stage == MESA_SHADER_COMPUTE)
+         return translate_kernel_stage_in(c, node, param, t);
       unsigned slot = VARYING_SLOT_VAR0 + (*next_varying)++;
       const char *name = md_key_str(node, "air.arg_name");
       nir_variable *var = make_io_var(c, nir_var_shader_in, t, slot, name);

@@ -1539,8 +1539,33 @@ main(int argc, char **argv)
    /* the shader */
    struct air_constant_value *fc;
    unsigned num_fc = air_module_function_constants(ctx, bitcode, bitcode_size, &fc);
+   /* A kernel's [[stage_in]] needs the pipeline's stage-input descriptor, which
+    * Metal gives at pipeline creation and air_run has no API for. This one is
+    * representative, for measuring that such kernels compile: attribute n is read
+    * from buffer 16 + n (above the kernel's own buffers in the corpus), offset 0,
+    * stride 16, one element per thread_position_in_grid.x.
+    * AIR_RUN_STAGE_IN=FORMAT[:STEP[:INDEXTYPE]] changes the MTLAttributeFormat
+    * (default 31, Float4), the MTLStepFunction (default 5) and the MTLIndexType of
+    * an ...Indexed step (index buffer 15). Nothing is bound there: the dispatch
+    * itself is only meaningful with AIR_RUN_COMPILE_ONLY. */
+   static struct air_stage_in stage_in;
+   {
+      unsigned sfmt = 31, sstep = 5, sidx = 1;
+      const char *e = getenv("AIR_RUN_STAGE_IN");
+      if (e)
+         sscanf(e, "%u:%u:%u", &sfmt, &sstep, &sidx);
+      for (unsigned n = 0; n + 16 < AIR_MAX_STAGE_IN; n++) {
+         stage_in.attribute[n].format = sfmt;
+         stage_in.attribute[n].buffer_index = 16 + n;
+         stage_in.layout[16 + n].stride = 16;
+         stage_in.layout[16 + n].step_function = sstep;
+      }
+      stage_in.index_type = sidx;
+      stage_in.index_buffer_index = 15;
+   }
    struct air_to_nir_options air_options = { .constants = fc, .num_constants = num_fc,
-                                            .library_wrapper = want_library };
+                                            .library_wrapper = want_library,
+                                            .stage_in = &stage_in };
    struct air_shader_info info;
    const char *err;
    nir_shader *fs = air_to_nir(ctx, bitcode, bitcode_size, NULL, &air_options, options,
