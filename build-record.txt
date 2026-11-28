@@ -1,0 +1,12 @@
+=== RedwoodAudio build: from 8b6b544ec989352fe1e2e59e8874db726f9c919a (run 46181833437) ===
+80c85ad2f1fb9ad452788c2eb2c6ea5be64c47cad8a62f35a92a1ee8fe227228  /Users/runner/work/_temp/audio/RedwoodAudio.driver/RedwoodAudio
+972bf707ce15a0f2d8336b441260f4d09267459d31b5fa3c710b8c22b26b94f1  /Users/runner/work/_temp/audio/RedwoodAudio.driver.tar
+/Users/runner/work/_temp/audio/RedwoodAudio.driver/RedwoodAudio: Mach-O 64-bit bundle arm64
+	/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation (compatibility version 150.0.0, current version 3502.0.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)
+0000000000004000 T _RedwoodAudio_Create
+/dev/redwood-audio
+/dev/redwood-mic
+redwood: audio: the microphone is listened to (/dev/redwood-mic: %s)
+/dev/redwood-haptic
+ (no /dev/redwood-haptic: not felt)
