@@ -1,0 +1,46 @@
+name: audio
+
+# P10 audio step 1 (build only): the RedwoodAudio HAL plug-in (userspace/redwood-audio,
+# HakiOS/Jesvi-iOS MIT, unchanged) for arm64 iOS. Runs on a push to a8-phase2 that touches
+# userspace/redwood-audio or this file; the product goes to branch audio-plugin-out.
+# Nothing is installed: the plug-in's place (/Library/Audio/Plug-Ins/HAL) needs the user.
+
+on:
+  push:
+    branches: [a8-phase2]
+    paths:
+      - 'userspace/redwood-audio/**'
+      - '.github/workflows/audio.yml'
+
+jobs:
+  build:
+    runs-on: macos-15
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build RedwoodAudio.driver
+        run: userspace/redwood-audio/build.sh "$RUNNER_TEMP/audio"
+      - name: The product is the phone's
+        run: |
+          set -e
+          b="$RUNNER_TEMP/audio/RedwoodAudio.driver"
+          file "$b/RedwoodAudio" | grep -q 'bundle arm64' || { echo "::error::not an arm64 bundle"; exit 1; }
+          nm -gU "$b/RedwoodAudio" | grep -q RedwoodAudio_Create || { echo "::error::no factory"; exit 1; }
+          strings "$b/RedwoodAudio" | grep -q /dev/redwood-audio || { echo "::error::no device path"; exit 1; }
+          plutil -lint "$b/Info.plist"
+          codesign -v "$b"
+      - name: Save the result to the audio-plugin-out branch
+        if: success()
+        run: |
+          mkdir -p saveout
+          cp "$RUNNER_TEMP"/audio/RedwoodAudio.driver.tar "$RUNNER_TEMP"/audio/build-record.txt saveout/
+          cd saveout
+          git init -q -b audio-plugin-out
+          git config user.name "a8-gpu"
+          git config user.email "a8-gpu@users.noreply.github.com"
+          echo "built from ${GITHUB_SHA} (run ${GITHUB_RUN_ID})" > BUILD_INFO.txt
+          git add .
+          git commit -q -m "audio-plugin-out from ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" audio-plugin-out

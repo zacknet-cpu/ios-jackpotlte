@@ -1,0 +1,324 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 80f1219..48a915c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@ bsd/dev/jackpotlte_mali.c		standard
+ bsd/dev/a5xelte_usb.c			standard
+ bsd/dev/a8_files.c			standard
+ bsd/dev/a8_acpm.c			standard
++bsd/dev/a8_audio.c			standard
+ bsd/dev/a8_slots.c			standard
+ bsd/dev/a5xelte_scsc.c			standard
+ bsd/dev/a5xelte_bt.c			standard
+diff --git a/bsd/dev/a5xelte_usb.c b/bsd/dev/a5xelte_usb.c
+index e2d5bbc..440b596 100644
+--- a/bsd/dev/a5xelte_usb.c
++++ b/bsd/dev/a5xelte_usb.c
+@@ -1681,6 +1681,7 @@ extern void a8_acpm_command(const char *args);  /* a8_acpm.c */
+ extern void a5xelte_scsc_command(const char *args); /* a5xelte_scsc.c, 0208 */
+ extern void a8_dvfs_command(const char *args);
+ extern void a8_tmu_command(const char *args);
++extern void a8_audio_command(const char *args);         /* a8_audio.c, 0242 */
+ extern void a8_tee_set(const char *names);      /* mem.c */
+ extern const char *a8_tee_get(void);
+ extern void a8_fixinto_set(const char *names);  /* mem.c */
+@@ -1740,7 +1741,7 @@ a8s_command(const char *line)
+ 		    "numbers after tap/swipe/key/shot are decimal, peek/poke hex\n");
+ 		printf("A8SH: clocks (a8dvfs=1): acpm | acpm log | acpm fvp PATH | "
+ 		    "acpm send CH W0 W1 W2 W3 | dvfs | dvfs table [DOMAIN] | "
+-		    "dvfs big|little|g3d KHZ | dvfs boot | tmu [on]\n");
++		    "dvfs big|little|g3d KHZ | dvfs boot | tmu [on] | audio [save [S]|clear]\n");
+ 		printf("A8SH: looking: tee NAME,NAME|- (stderr and log of those programs, "
+ 		    "from their next start) | sample NAME|PID [N]\n");
+ 		printf("A8SH: fixinto NAME,NAME|- (the fix library into those too) | "
+@@ -2132,6 +2133,8 @@ a8s_command(const char *line)
+ 		a8_dvfs_command(rest);
+ 	} else if (a8s_word(line, "tmu", &rest)) {
+ 		a8_tmu_command(rest);
++	} else if (a8s_word(line, "audio", &rest)) {
++		a8_audio_command(rest);
+ 	} else if (a8s_word(line, "tee", &rest)) {
+ 		while (*rest == ' ') {
+ 			rest++;
+diff --git a/bsd/dev/a8_audio.c b/bsd/dev/a8_audio.c
+new file mode 100644
+index 0000000..b36da6b
+--- /dev/null
++++ b/bsd/dev/a8_audio.c
+@@ -0,0 +1,259 @@
++/*
++ * 0242 (P10 audio, step 1): /dev/redwood-audio with a recording sink.
++ *
++ * iOS's audio server (mediaserverd) is given HakiOS's RedwoodAudio HAL plug-in (MIT; the
++ * route ios-rain made iOS play sound with), which presents the iPhone X's "Speaker" device to
++ * Apple's VirtualAudio router and writes what the server mixed for it here.  The ABI is the
++ * plug-in's (Jesvi-iOS userland/src/redwood_audio.h), unchanged, so the plug-in needs no edit:
++ *   write()  whole frames, 48 kHz, 16-bit signed little endian, left then right; never blocks
++ *            (the writer is the server's real-time thread); what the sink cannot take is lost
++ *   ioctl    REDWOOD_AUDIO_SET_VOLUME (_IOW('r', 1, {u32 below, u32 muted})): iOS's volume
++ * This step has no hardware sink (ABOX + TFA9872 come later, research\p10-audio-plan.md): the
++ * frames go into a ring of the last A8AUD_SECONDS seconds in memory, and the console command
++ *   audio                 counters (opens, frames written, dropped, volume, ring fill)
++ *   audio save [SECONDS]  writes the last SECONDS (default all) to
++ *                         /private/var/mobile/Library/a8audio.raw (raw S16LE stereo 48 kHz)
++ *   audio clear           empties the ring
++ * Only with boot-arg a8audio=1 (default 0: no node, nothing changes).  Nothing here touches a
++ * clock, a regulator, the codec or the amplifier.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/ioccom.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++
++#define A8AUD_RATE      48000
++#define A8AUD_FRAME     4u
++#define A8AUD_SECONDS   20u
++#define A8AUD_RING      (A8AUD_RATE * A8AUD_FRAME * A8AUD_SECONDS)     /* 3.84 MB */
++#define A8AUD_PATH      "/private/var/mobile/Library/a8audio.raw"
++
++struct a8aud_volume {
++	uint32_t below;         /* eighths of a dB under the loudest */
++	uint32_t muted;
++};
++#define A8AUD_SET_VOLUME _IOW('r', 1, struct a8aud_volume)
++
++void a8_audio_init(void);
++void a8_audio_command(const char *args);
++extern int a8_files_store(const char *path, const void *buf, uint32_t size);      /* a8_files.c */
++
++static LCK_GRP_DECLARE(a8aud_grp, "a8audio");
++static LCK_MTX_DECLARE(a8aud_lock, &a8aud_grp);
++
++static struct {
++	bool            ready;
++	int             major;
++	uint8_t        *ring;           /* allocated at the first open */
++	uint32_t        head;           /* next byte to write */
++	uint32_t        fill;           /* bytes held, up to A8AUD_RING */
++	uint64_t        frames, dropped, opens, writes;
++	uint32_t        open_now;
++	struct a8aud_volume volume;
++	uint32_t        volume_sets;
++	uint8_t         partial[A8AUD_FRAME];
++	uint32_t        partial_len;
++} a8aud;
++
++static int
++a8aud_open(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)dev; (void)flags; (void)devtype; (void)p;
++	lck_mtx_lock(&a8aud_lock);
++	if (a8aud.ring == NULL) {
++		a8aud.ring = kalloc_data(A8AUD_RING, Z_WAITOK | Z_ZERO);
++	}
++	a8aud.opens++;
++	a8aud.open_now++;
++	lck_mtx_unlock(&a8aud_lock);
++	if (a8aud.ring == NULL) {
++		return ENOMEM;
++	}
++	printf("A8 AUDIO: /dev/redwood-audio opened by %s (open %u)\n", p ? proc_best_name(p) : "?",
++	    a8aud.open_now);
++	return 0;
++}
++
++static int
++a8aud_close(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)dev; (void)flags; (void)devtype; (void)p;
++	lck_mtx_lock(&a8aud_lock);
++	if (a8aud.open_now > 0) {
++		a8aud.open_now--;
++	}
++	lck_mtx_unlock(&a8aud_lock);
++	return 0;
++}
++
++/* bytes into the ring, oldest overwritten; called with the lock held */
++static void
++a8aud_put(const uint8_t *buf, uint32_t n)
++{
++	while (n > 0) {
++		uint32_t room = A8AUD_RING - a8aud.head, k = n < room ? n : room;
++
++		memcpy(a8aud.ring + a8aud.head, buf, k);
++		a8aud.head = (a8aud.head + k) % A8AUD_RING;
++		a8aud.fill = a8aud.fill + k > A8AUD_RING ? A8AUD_RING : a8aud.fill + k;
++		buf += k;
++		n -= k;
++	}
++}
++
++static int
++a8aud_write(dev_t dev, struct uio *uio, int ioflag)
++{
++	uint8_t chunk[1024];
++	int error = 0;
++
++	(void)dev; (void)ioflag;
++	while (uio_resid(uio) > 0 && error == 0) {
++		uint32_t n = (uint32_t)MIN((user_ssize_t)sizeof(chunk), uio_resid(uio));
++
++		error = uiomove((caddr_t)chunk, (int)n, uio);
++		if (error != 0) {
++			break;
++		}
++		/* try, never wait: the writer is a real-time thread */
++		if (!lck_mtx_try_lock(&a8aud_lock)) {
++			a8aud.dropped += n / A8AUD_FRAME;
++			continue;
++		}
++		if (a8aud.ring != NULL) {
++			a8aud_put(chunk, n);
++			a8aud.frames += n / A8AUD_FRAME;
++		} else {
++			a8aud.dropped += n / A8AUD_FRAME;
++		}
++		a8aud.writes++;
++		lck_mtx_unlock(&a8aud_lock);
++	}
++	return error;
++}
++
++static int
++a8aud_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	(void)dev; (void)flag; (void)p;
++	if (cmd != A8AUD_SET_VOLUME) {
++		return ENOTTY;
++	}
++	lck_mtx_lock(&a8aud_lock);
++	memcpy(&a8aud.volume, data, sizeof(a8aud.volume));
++	a8aud.volume_sets++;
++	lck_mtx_unlock(&a8aud_lock);
++	printf("A8 AUDIO: volume %u.%u dB under the loudest%s\n", a8aud.volume.below / 8,
++	    (a8aud.volume.below % 8) * 125 / 100, a8aud.volume.muted ? ", muted" : "");
++	return 0;
++}
++
++static const struct cdevsw a8aud_cdevsw = {
++	.d_open = a8aud_open,
++	.d_close = a8aud_close,
++	.d_read = eno_rdwrt,
++	.d_write = a8aud_write,
++	.d_ioctl = a8aud_ioctl,
++	.d_stop = eno_stop,
++	.d_reset = eno_reset,
++	.d_ttys = NULL,
++	.d_select = eno_select,
++	.d_mmap = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type = 0,
++};
++
++void
++a8_audio_init(void)
++{
++	int on = 0;
++
++	(void)PE_parse_boot_argn("a8audio", &on, sizeof(on));
++	if (!on) {
++		printf("A8 AUDIO: off (a8audio=1 makes /dev/redwood-audio with a recording sink)\n");
++		return;
++	}
++	a8aud.major = cdevsw_add(-1, &a8aud_cdevsw);
++	if (a8aud.major < 0) {
++		printf("A8 AUDIO: no character device major (%d)\n", a8aud.major);
++		return;
++	}
++	if (devfs_make_node(makedev(a8aud.major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
++	    "redwood-audio") == NULL) {
++		printf("A8 AUDIO: /dev/redwood-audio could not be made\n");
++		return;
++	}
++	a8aud.ready = true;
++	printf("A8 AUDIO: /dev/redwood-audio ready (major %d): 48 kHz S16LE stereo into a %u s "
++	    "ring; console \"audio save\" writes %s\n", a8aud.major, A8AUD_SECONDS, A8AUD_PATH);
++}
++
++/* the console's "audio" */
++void
++a8_audio_command(const char *args)
++{
++	uint32_t seconds = 0, want, start, first;
++	uint8_t *copy;
++	int error;
++
++	while (*args == ' ') {
++		args++;
++	}
++	if (!a8aud.ready) {
++		printf("A8 AUDIO: off (boot-arg a8audio=1)\n");
++		return;
++	}
++	if (strncmp(args, "clear", 5) == 0) {
++		lck_mtx_lock(&a8aud_lock);
++		a8aud.head = a8aud.fill = 0;
++		lck_mtx_unlock(&a8aud_lock);
++		printf("A8 AUDIO: ring emptied\n");
++		return;
++	}
++	if (strncmp(args, "save", 4) != 0) {
++		printf("A8 AUDIO: open %u (opens %llu), frames %llu (%llu.%02llu s), dropped %llu, writes %llu, "
++		    "ring %u.%02u s of %u, volume %u/8 dB under%s (%u sets)\n", a8aud.open_now, a8aud.opens,
++		    a8aud.frames, a8aud.frames / A8AUD_RATE, a8aud.frames % A8AUD_RATE * 100 / A8AUD_RATE,
++		    a8aud.dropped, a8aud.writes, a8aud.fill / (A8AUD_RATE * A8AUD_FRAME),
++		    a8aud.fill % (A8AUD_RATE * A8AUD_FRAME) * 100 / (A8AUD_RATE * A8AUD_FRAME), A8AUD_SECONDS,
++		    a8aud.volume.below, a8aud.volume.muted ? ", muted" : "", a8aud.volume_sets);
++		return;
++	}
++	args += 4;
++	while (*args == ' ') {
++		args++;
++	}
++	while (*args >= '0' && *args <= '9') {
++		seconds = seconds * 10 + (uint32_t)(*args++ - '0');
++	}
++	lck_mtx_lock(&a8aud_lock);
++	want = seconds == 0 ? a8aud.fill : MIN(a8aud.fill, seconds * A8AUD_RATE * A8AUD_FRAME);
++	want -= want % A8AUD_FRAME;
++	copy = want ? kalloc_data(want, Z_WAITOK) : NULL;
++	if (copy != NULL) {
++		start = (a8aud.head + A8AUD_RING - want) % A8AUD_RING;
++		first = MIN(want, A8AUD_RING - start);
++		memcpy(copy, a8aud.ring + start, first);
++		memcpy(copy + first, a8aud.ring, want - first);
++	}
++	lck_mtx_unlock(&a8aud_lock);
++	if (copy == NULL) {
++		printf("A8 AUDIO: nothing to save (ring holds %u bytes)\n", a8aud.fill);
++		return;
++	}
++	error = a8_files_store(A8AUD_PATH, copy, want);
++	kfree_data(copy, want);
++	printf("A8 AUDIO: saved %u bytes (%u.%02u s) to %s: %s\n", want, want / (A8AUD_RATE * A8AUD_FRAME),
++	    want % (A8AUD_RATE * A8AUD_FRAME) * 100 / (A8AUD_RATE * A8AUD_FRAME), A8AUD_PATH,
++	    error == 0 ? "ok" : "FAILED");
++}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 6cf4f20..cdca76c 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1055,6 +1055,12 @@ bsd_init(void)
+ 
+ 		a8_clock_cold_restore();
+ 	}
++	/* 0242: /dev/redwood-audio with a recording sink (a8audio=1) */
++	{
++		extern void a8_audio_init(void);
++
++		a8_audio_init();
++	}
+ #endif
+ 	bsd_init_kprintf("calling bsd_utaskbootstrap\n");
+ 	bsd_utaskbootstrap();
