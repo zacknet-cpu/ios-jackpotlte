@@ -1,0 +1,102 @@
+# 0246 (P4 + P12b, from the 11-28 tries): Wi-Fi ADD-SCAN.req in the vendor layout (10 + 26 bytes plus the
+# scan timing IE before the channel list; a8wlanscan=0 = old 0243 layout) after ADD-SCAN.cfm 0x800A; a8wlanvif=N
+# overrides vif 1 in ADD-VIF and ADD-SCAN. SSP: a8ssp=1 + a8ssp_usi=1 writes USI2 mode 0x4 (SPI; S-Boot leaves 0xa =
+# UART + HSI2C1). Defaults unchanged. Notes: research/p4-wifi-800a.md, research/p12b-ssp-regs.md (PC folder).
+
+diff --git a/bsd/dev/a5xelte_wlan.c b/bsd/dev/a5xelte_wlan.c
+index 7d2cc21..b4cf8ac 100644
+--- a/bsd/dev/a5xelte_wlan.c
++++ b/bsd/dev/a5xelte_wlan.c
+@@ -297,7 +297,7 @@ a5wlan_report(const char *what, uint32_t waited)
+ #define SIG_ADD_SCAN_CFM        0x2105u
+ #define SIG_SCAN_IND            0x2300u
+ #define SIG_SCAN_DONE_IND       0x2301u
+-#define A5WLAN_VIF              1u
++#define A5WLAN_VIF              a5w5_vif()     /* 0246: 1, or boot-arg a8wlanvif=0..15 */
+ #define A5WLAN_SCAN_ID          0x0100u         /* (vif << 8) | SLSI_SCAN_HW_ID */
+ #define A5WLAN_NETS             40u
+ 
+@@ -516,6 +516,15 @@ a5w5_poll(uint32_t ms, bool (*until)(void))
+ static bool a5w5_vif_answered(void)  { return a5w5.vif_cfm >= 0; }
+ static bool a5w5_scan_answered(void) { return a5w5.scan_done || (a5w5.scan_cfm > 0); }
+ 
++static uint16_t
++a5w5_vif(void)
++{
++	uint32_t vif = 1;
++
++	(void)PE_parse_boot_argn("a8wlanvif", &vif, sizeof(vif));
++	return (uint16_t)(vif <= 15 ? vif : 1);
++}
++
+ static void
+ a5w5_put16(uint8_t *p, uint16_t v)
+ {
+@@ -527,8 +536,24 @@ a5w5_put16(uint8_t *p, uint16_t v)
+ static void
+ a5w5_scan(void)
+ {
+-	uint8_t req[10 + 24] = { 0 }, ie[7 + 13 * 3];
+-	uint32_t n = 7;
++	/* 0246: the vendor signal is 10 + 26 bytes (12 spare bytes after report mode) and always
++	 * carries the scan timing IE (dd 11 00 16 32 01 01 + 12 zero bytes = firmware defaults)
++	 * before the channel list (slsi_mlme_add_scan; research/p4-wifi-800a.md). Ours was 34 bytes
++	 * with no timing IE and got ADD-SCAN.cfm 0x800A (INVALID_VIRTUAL_INTERFACE_INDEX).
++	 * a8wlanscan=0 sends the old 0243 layout. */
++	uint8_t req[10 + 26] = { 0 }, all[19 + 7 + 13 * 3] = { 0 }, *ie;
++	uint32_t n = 7, len = 10 + 26, pre = 19;
++	int layout = 1;
++
++	(void)PE_parse_boot_argn("a8wlanscan", &layout, sizeof(layout));
++	if (layout == 0) {
++		len = 10 + 24;
++		pre = 0;
++	} else {
++		all[0] = 0xdd; all[1] = 0x11; all[2] = 0x00; all[3] = 0x16; all[4] = 0x32; all[5] = 0x01;
++		all[6] = 0x01;
++	}
++	ie = all + pre;
+ 
+ 	a5w5.nets = 0;
+ 	a5w5.scan_cfm = -1;
+@@ -548,8 +573,9 @@ a5w5_scan(void)
+ 		n += 3;
+ 		ie[1] = (uint8_t)(ie[1] + 3);
+ 	}
+-	printf("A5XELTE WLAN: step 6: MLME-ADD-SCAN.req, passive (listen only), channels 1-13\n");
+-	if (!a5w5_send(req, (uint32_t)sizeof(req), ie, n)) {
++	printf("A5XELTE WLAN: step 6: MLME-ADD-SCAN.req, passive (listen only), channels 1-13, %s layout "
++	    "(%u + %u bytes)\n", layout == 0 ? "0243" : "vendor", len, pre + n);
++	if (!a5w5_send(req, len, all, pre + n)) {
+ 		printf("A5XELTE WLAN: step 6: the request could not be queued\n");
+ 		return;
+ 	}
+diff --git a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
+index 24b5265..576196c 100644
+--- a/bsd/dev/jackpotlte_ssp.c
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -551,6 +551,24 @@ ssp_thread(void *arg, wait_result_t w)
+ 			ssp_sleep_ms(1000);
+ 		}
+ 	}
++	if (ssp.mode == 1) {
++		uint32_t usi = 0, v = 0, esr = 0;
++
++		/* 0246: S-Boot leaves USI2 in mode 0xa (UART + HSI2C1, vendor usi.c), so the window at
++		 * 0x13980000 is a UART, not SPI. The vendor driver writes 0x4 (SPI; jackpotlte DT
++		 * usi_mode = "spi"). Only with a8ssp_usi=1 (a new SoC config write: the user decides). */
++		(void)PE_parse_boot_argn("a8ssp_usi", &usi, sizeof(usi));
++		if (usi == 1 && prd(ssp.usi, 0x008, &v, &esr)) {
++			wr(ssp.usi, 0x008, 0x4u);
++			(void)prd(ssp.usi, 0x008, &v, &esr);
++			printf("JACKPOTLTE SSP: a8ssp_usi=1: USI2 mode now %#x (want 0x4 = SPI)\n", v);
++			ssp_sleep_ms(10);
++		} else if (usi == 1) {
++			printf("JACKPOTLTE SSP: USI2 read refused (esr %#x); mode not changed\n", esr);
++		} else {
++			printf("JACKPOTLTE SSP: USI2 mode left as is (a8ssp_usi=1 sets SPI)\n");
++		}
++	}
+ 	spi_setup();
+ 	ssp.state = 2;
+ 	for (int i = 0; i < 8 && ssp_rx(); i++) {
