@@ -1,0 +1,235 @@
+panfrost: compile more AIR (Metal) shaders for Bifrost v6 (Mali-G71).
+
+Measured with the host panfrost + noop drm-shim build (PAN_GPU_ID=6000) over our iOS 16.7
+corpus: 2149 -> 2192 of 2224 translated entry points compile. Each change is a Bifrost limit
+or a panfrost bug that AIR reaches and GL does not:
+- bifrost_compile.c: NIR demote / demote_if (Metal's discard_fragment) emit DISCARD like
+  terminate. Bifrost's DISCARD marks the lane and lets it run on as a helper, so
+  derivatives stay valid (demote's rule). (4 shaders: "Unhandled intrinsic demote")
+- query_levels / texture_samples (textureQueryLevels, sample counts) become sysvals
+  TEXTURE_LEVELS / TEXTURE_SAMPLES read from the bound sampler view, as txs already is;
+  Bifrost has no instruction for them. (13: bi_tex_op "should've been lowered")
+- pan_lower_noperspective.c: the w multiply converts w to the varying's own size; a
+  half-precision noperspective varying made a 16 x 32-bit fmul. (12: nir_builder
+  src_bit_size == bit_size)
+- pan_shader.c, before Bifrost (arch <= 8): 16-bit vertex outputs are stored as 32 bits
+  and 16-bit flat fragment inputs read as 32 bits and narrowed (bi_emit_store_vary /
+  bi_emit_load_vary take only 32-bit on v6/v7); position and point size get a float type
+  (the IDVS position fast path asserts float); nir_lower_frexp; integer ALU narrower than
+  32 bits is done in 32 bits (bi_packer has no encoding for some v4i8 / v2i16 lane selects).
+Not fixed (32 left, research\p13-corpus\bifrost-167.md): compute kernels with [[stage_in]]
+(need the pipeline's stage-input descriptor), v4i8/v2i16 swizzles inside Bifrost's own
+lowering, FREXPM packer states, layered rendering from a vertex shader, framebuffer fetch
+divergence, one register-slot and one variable-workgroup subgroup case.
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -1972,10 +1972,15 @@
+       bi_emit_ld_tile(b, instr);
+       break;
+ 
++   /* AIR (Metal) fragments discard with NIR's demote. Bifrost's DISCARD
++    * marks the lane and lets it run on as a helper, so derivatives stay
++    * valid -- demote's rule; terminate's "no more work" is only a hint. */
++   case nir_intrinsic_demote_if:
+    case nir_intrinsic_terminate_if:
+       bi_discard_b32(b, bi_src_index(&instr->src[0]));
+       break;
+ 
++   case nir_intrinsic_demote:
+    case nir_intrinsic_terminate:
+       bi_discard_f32(b, bi_zero(), bi_zero(), BI_CMPF_EQ);
+       break;
+--- a/src/panfrost/util/pan_lower_noperspective.c
++++ b/src/panfrost/util/pan_lower_noperspective.c
+@@ -182,7 +182,9 @@
+       is_noperspective_output(b, sem.location, state->noperspective_outputs);
+ 
+    nir_def *old_value = intrin->src[0].ssa;
+-   nir_def *noperspective_value = nir_fmul(b, old_value, state->pos_w);
++   /* half-precision varyings (AIR/Metal) are multiplied at their own size */
++   nir_def *noperspective_value =
++      nir_fmul(b, old_value, nir_f2fN(b, state->pos_w, old_value->bit_size));
+    nir_def *new_value =
+       nir_bcsel(b, is_noperspective, noperspective_value, old_value);
+ 
+@@ -206,7 +208,8 @@
+    nir_def *bary = intrin->src[0].ssa;
+    nir_def *fragcoord_w = nir_load_frag_coord_zw_pan(b, bary, .component = 3);
+ 
+-   nir_def *new_value = nir_fmul(b, &intrin->def, fragcoord_w);
++   nir_def *new_value =
++      nir_fmul(b, &intrin->def, nir_f2fN(b, fragcoord_w, intrin->def.bit_size));
+    nir_def_rewrite_uses_after(&intrin->def, new_value, new_value->parent_instr);
+ 
+    return true;
+--- a/src/gallium/drivers/panfrost/pan_context.h
++++ b/src/gallium/drivers/panfrost/pan_context.h
+@@ -296,6 +296,8 @@
+    PAN_SYSVAL_BLEND_CONSTANTS = 16,
+    PAN_SYSVAL_XFB = 17,
+    PAN_SYSVAL_NUM_VERTICES = 18,
++   PAN_SYSVAL_TEXTURE_LEVELS = 19,  /* AIR: nir_texop_query_levels */
++   PAN_SYSVAL_TEXTURE_SAMPLES = 20, /* AIR: nir_texop_texture_samples */
+ };
+ 
+ #define PAN_TXS_SYSVAL_ID(texidx, dim, is_array)                               \
+--- a/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
++++ b/src/gallium/drivers/panfrost/pan_nir_lower_sysvals.c
+@@ -155,9 +155,16 @@
+       nir_tex_instr *tex = nir_instr_as_tex(instr);
+       old = &tex->def;
+ 
+-      if (tex->op != nir_texop_txs)
++      /* Bifrost has no instruction for the level or sample count of a
++       * texture (bi_tex_op: "should've been lowered"); like txs, they come
++       * from the bound sampler view (AIR shaders ask for both) */
++      if (tex->op == nir_texop_query_levels)
++         sysval = PAN_SYSVAL(TEXTURE_LEVELS, tex->texture_index);
++      else if (tex->op == nir_texop_texture_samples)
++         sysval = PAN_SYSVAL(TEXTURE_SAMPLES, tex->texture_index);
++      else if (tex->op != nir_texop_txs)
+          return false;
+-
++      else
+       /* XXX: This is broken for dynamic indexing */
+       sysval = PAN_SYSVAL(TEXTURE_SIZE,
+                           PAN_TXS_SYSVAL_ID(tex->texture_index,
+--- a/src/gallium/drivers/panfrost/pan_helpers.c
++++ b/src/gallium/drivers/panfrost/pan_helpers.c
+@@ -38,6 +38,8 @@
+          break;
+ 
+       case PAN_SYSVAL_TEXTURE_SIZE:
++      case PAN_SYSVAL_TEXTURE_LEVELS:
++      case PAN_SYSVAL_TEXTURE_SAMPLES:
+          dirty_shader |= PAN_DIRTY_STAGE_TEXTURE;
+          break;
+ 
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -1233,6 +1233,20 @@
+          panfrost_upload_txs_sysval(batch, st, PAN_SYSVAL_ID(sysval),
+                                     &uniforms[i]);
+          break;
++      case PAN_SYSVAL_TEXTURE_LEVELS:
++      case PAN_SYSVAL_TEXTURE_SAMPLES: {
++         struct panfrost_sampler_view *view =
++            batch->ctx->sampler_views[st][PAN_SYSVAL_ID(sysval)];
++         struct pipe_sampler_view *tex = view ? &view->base : NULL;
++
++         if (tex == NULL || tex->target == PIPE_BUFFER)
++            uniforms[i].u[0] = 1;
++         else if (PAN_SYSVAL_TYPE(sysval) == PAN_SYSVAL_TEXTURE_LEVELS)
++            uniforms[i].u[0] = tex->u.tex.last_level - tex->u.tex.first_level + 1;
++         else
++            uniforms[i].u[0] = MAX2(tex->texture->nr_samples, 1);
++         break;
++      }
+       case PAN_SYSVAL_SSBO:
+          panfrost_upload_ssbo_sysval(batch, st, PAN_SYSVAL_ID(sysval),
+                                      &uniforms[i]);
+--- a/src/gallium/drivers/panfrost/pan_shader.c
++++ b/src/gallium/drivers/panfrost/pan_shader.c
+@@ -107,6 +107,87 @@
+    return true;
+ }
+ 
++/*
++ * AIR (Metal) shaders pass half-precision varyings and may give a vertex
++ * shader's outputs an integer or unsized type. Bifrost before Valhall stores
++ * only 32-bit varyings (bi_emit_store_vary), reads flat ones only as 32 bits
++ * (bi_emit_load_vary) and its position fast path wants a float type. Widen
++ * here: a 16-bit vertex output is stored as 32 bits and a 16-bit flat
++ * fragment input is read as 32 bits and narrowed, so both sides agree.
++ */
++static bool
++pan_widen_varying(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   gl_shader_stage stage = b->shader->info.stage;
++
++   if (stage == MESA_SHADER_VERTEX && intr->intrinsic == nir_intrinsic_store_output) {
++      nir_def *v = intr->src[0].ssa;
++      nir_alu_type T = nir_intrinsic_src_type(intr);
++      nir_alu_type base = nir_alu_type_get_base_type(T);
++      bool pos = nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_POS;
++      bool changed = false;
++
++      b->cursor = nir_before_instr(&intr->instr);
++      if (v->bit_size == 16) {
++         v = base == nir_type_int ? nir_i2i32(b, v) :
++             base == nir_type_uint || base == nir_type_bool ? nir_u2u32(b, v) :
++             nir_f2f32(b, v);
++         nir_src_rewrite(&intr->src[0], v);
++         changed = true;
++      }
++      bool psiz = nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_PSIZ;
++      if (pos || psiz)
++         base = nir_type_float;
++      if (changed || nir_alu_type_get_type_size(T) != v->bit_size || pos || psiz) {
++         nir_intrinsic_set_src_type(intr, base | v->bit_size);
++         return true;
++      }
++      return false;
++   }
++   if (stage == MESA_SHADER_FRAGMENT && intr->intrinsic == nir_intrinsic_load_input &&
++       intr->def.bit_size == 16) {
++      nir_alu_type base = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
++
++      b->cursor = nir_after_instr(&intr->instr);
++      intr->def.bit_size = 32;
++      nir_intrinsic_set_dest_type(intr, base | 32);
++      nir_def *narrow = base == nir_type_float ? nir_f2f16(b, &intr->def) : nir_u2u16(b, &intr->def);
++      nir_def_rewrite_uses_after(&intr->def, narrow, narrow->parent_instr);
++      return true;
++   }
++   return false;
++}
++
++/*
++ * Bifrost v6/v7 packs some 8-bit vec4 and 16-bit vec2 integer swizzles and
++ * lane selects that no encoding has (bi_packer asserts: swz_v4i8, swz_v2i16,
++ * iadd_v4s8, isub_v4s8, iadd_v2s16), which Metal kernels reach with their
++ * uchar4/short2 arithmetic. Integer ALU work narrower than 32 bits is done in
++ * 32 bits instead (nir_lower_bit_size converts and truncates exactly).
++ */
++static unsigned
++pan_widen_small_int_alu(const nir_instr *instr, UNUSED void *data)
++{
++   if (instr->type != nir_instr_type_alu)
++      return 0;
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   const nir_op_info *info = &nir_op_infos[alu->op];
++   if (info->is_conversion || alu->op == nir_op_mov || nir_op_is_vec(alu->op))
++      return 0;
++   unsigned bits = alu->def.bit_size;
++   for (unsigned i = 0; i < info->num_inputs; i++)
++      bits = MIN2(bits, nir_src_bit_size(alu->src[i].src));
++   if (bits == 1 || bits >= 32)
++      return 0;
++   nir_alu_type out = nir_alu_type_get_base_type(info->output_type);
++   nir_alu_type in = nir_alu_type_get_base_type(info->input_types[0]);
++   bool is_int = out == nir_type_int || out == nir_type_uint ||
++                 in == nir_type_int || in == nir_type_uint;
++   if (bits == 8 || (bits == 16 && is_int))
++      return 32;
++   return 0;
++}
++
+ static void
+ panfrost_shader_compile(struct panfrost_screen *screen, const nir_shader *ir,
+                         struct util_debug_callback *dbg,
+@@ -194,6 +275,13 @@
+       NIR_PASS(_, s, pan_nir_lower_static_noperspective,
+                key->vs.noperspective_varyings);
+ 
++   if (dev->arch <= 8) {
++      NIR_PASS(_, s, nir_shader_intrinsics_pass, pan_widen_varying,
++               nir_metadata_control_flow, NULL);
++      NIR_PASS(_, s, nir_lower_frexp);   /* bi_packer has no frexpm state for these */
++      NIR_PASS(_, s, nir_lower_bit_size, pan_widen_small_int_alu, NULL);
++   }
++
+    NIR_PASS(_, s, panfrost_nir_lower_sysvals, dev->arch, &out->sysvals);
+ 
+    /* For now, we only allow pushing the default UBO 0, and the sysval UBO (if
