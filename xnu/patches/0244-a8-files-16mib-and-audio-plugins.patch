@@ -1,0 +1,83 @@
+# 0244 (P10 audio step 1 + P13 phase 2 files): console fput up to 16 MiB; with a8audio=1 fput/fmv/fmkdir
+# may also write under /Library/Audio/Plug-Ins/ (HAL plug-ins load only from there). No . or ..
+
+diff --git a/bsd/dev/a8_files.c b/bsd/dev/a8_files.c
+index 21d0118..801a713 100644
+--- a/bsd/dev/a8_files.c
++++ b/bsd/dev/a8_files.c
+@@ -52,7 +52,8 @@ bool a8_gl_resolve_inject(const char *library, size_t liblen, char *out, size_t
+ bool a8_fix_library_ok(void);
+ 
+ #define A8F_MAX_GET     (512u << 10)
+-#define A8F_MAX_PUT     (4096u << 10)    /* 0202: mx140.bin is 1360017 bytes */
++/* 0202: mx140.bin is 1360017 bytes; 0244: 16 MiB (P13's air_run and libredwoodair are ~12.5 MB) */
++#define A8F_MAX_PUT     (16384u << 10)
+ #define A8F_PATH        512u
+ 
+ static const char a8f_b64[] =
+@@ -106,6 +107,29 @@ a8f_has(const char *s, const char *sub)
+ 	return false;
+ }
+ 
++/*
++ * 0244: where the console may write (fput, fmv, fmkdir).  Always under /private/var/ (the data
++ * volume).  With boot-arg a8audio=1 also under /Library/Audio/Plug-Ins/ (P10: the audio server
++ * loads HAL plug-ins only from there; the user allowed that one folder on 11-28).  No . or ..
++ * anywhere in the path.
++ */
++static bool
++a8f_writable(const char *path)
++{
++	size_t n = strlen(path);
++	int audio = 0;
++
++	if (a8f_has(path, "/../") || a8f_has(path, "/./") ||
++	    (n >= 3 && strcmp(path + n - 3, "/..") == 0) || (n >= 2 && strcmp(path + n - 2, "/.") == 0)) {
++		return false;
++	}
++	if (strncmp(path, "/private/var/", 13) == 0) {
++		return true;
++	}
++	(void)PE_parse_boot_argn("a8audio", &audio, sizeof(audio));
++	return audio != 0 && strncmp(path, "/Library/Audio/Plug-Ins/", 24) == 0 && n > 24;
++}
++
+ /* Next space-separated word of *p into out (bounded); false when none. */
+ static bool
+ a8f_word(const char **p, char *out, size_t size)
+@@ -330,9 +354,8 @@ a8f_put(const char *args)
+ 		a8f_put_state.owner = true;
+ 	}
+ 	/* The data volume only, and no way out of it. */
+-	if (strncmp(a8f_put_state.path, "/private/var/", 13) != 0 ||
+-	    a8f_has(a8f_put_state.path, "/../") || a8f_has(a8f_put_state.path, "/./")) {
+-		printf("A8F PUT error: only files under /private/var/ (no . or ..): %s\n",
++	if (!a8f_writable(a8f_put_state.path)) {
++		printf("A8F PUT error: only files under /private/var/ (a8audio=1: also /Library/Audio/Plug-Ins/; no . or ..): %s\n",
+ 		    a8f_put_state.path);
+ 		a8f_put_reset();
+ 		return;
+@@ -561,10 +584,8 @@ a8f_mv(const char *args)
+ 		printf("A8F MV error: fmv FROM TO (both under /private/var/)\n");
+ 		return;
+ 	}
+-	if (strncmp(from, "/private/var/", 13) != 0 || strncmp(to, "/private/var/", 13) != 0 ||
+-	    a8f_has(from, "/../") || a8f_has(from, "/./") ||
+-	    a8f_has(to, "/../") || a8f_has(to, "/./")) {
+-		printf("A8F MV error: only under /private/var/ (no . or ..): %s -> %s\n", from, to);
++	if (!a8f_writable(from) || !a8f_writable(to)) {
++		printf("A8F MV error: only under /private/var/ (a8audio=1: also /Library/Audio/Plug-Ins/; no . or ..): %s -> %s\n", from, to);
+ 		return;
+ 	}
+ 	error = a8_kernel_rename(from, to);
+@@ -586,8 +607,8 @@ a8f_mkdir(const char *args)
+ 		printf("A8F MKDIR error: fmkdir PATH (under /private/var/)\n");
+ 		return;
+ 	}
+-	if (strncmp(path, "/private/var/", 13) != 0 || a8f_has(path, "/../") || a8f_has(path, "/./")) {
+-		printf("A8F MKDIR error: only under /private/var/ (no . or ..): %s\n", path);
++	if (!a8f_writable(path)) {
++		printf("A8F MKDIR error: only under /private/var/ (a8audio=1: also /Library/Audio/Plug-Ins/; no . or ..): %s\n", path);
+ 		return;
+ 	}
+ 	error = a8_kernel_mkdir(path);
