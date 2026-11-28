@@ -1,0 +1,845 @@
+# 0245 (P12b sensors, steps 1-4): bsd/dev/jackpotlte_ssp.c, the sensor hub (SSP, STM32 on SPI4) driver, polled,
+# console only (ssp | ssp on TYPE [MS] | ssp off TYPE | ssp dump), no HID services. Off unless a8ssp=1 (a8ssp=2: dump only).
+# No clock/voltage writes, no MCU reset (a8ssp_reset=1 opts in), boot0 low. DRAFT, never built or run.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 48a915c..546513f 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@ bsd/dev/a5xelte_usb.c			standard
+ bsd/dev/a8_files.c			standard
+ bsd/dev/a8_acpm.c			standard
+ bsd/dev/a8_audio.c			standard
++bsd/dev/jackpotlte_ssp.c		standard
+ bsd/dev/a8_slots.c			standard
+ bsd/dev/a5xelte_scsc.c			standard
+ bsd/dev/a5xelte_bt.c			standard
+diff --git a/bsd/dev/a5xelte_usb.c b/bsd/dev/a5xelte_usb.c
+index aec68f1..6b6d7a5 100644
+--- a/bsd/dev/a5xelte_usb.c
++++ b/bsd/dev/a5xelte_usb.c
+@@ -1682,6 +1682,7 @@ extern void a5xelte_scsc_command(const char *args); /* a5xelte_scsc.c, 0208 */
+ extern void a8_dvfs_command(const char *args);
+ extern void a8_tmu_command(const char *args);
+ extern void a8_audio_command(const char *args);         /* a8_audio.c, 0242 */
++extern void a8_ssp_command(const char *args);           /* jackpotlte_ssp.c, 0245 */
+ extern void a5xelte_wlan_command(const char *args);     /* a5xelte_wlan.c, 0243 */
+ extern void a8_tee_set(const char *names);      /* mem.c */
+ extern const char *a8_tee_get(void);
+@@ -1743,6 +1744,7 @@ a8s_command(const char *line)
+ 		printf("A8SH: clocks (a8dvfs=1): acpm | acpm log | acpm fvp PATH | "
+ 		    "acpm send CH W0 W1 W2 W3 | dvfs | dvfs table [DOMAIN] | "
+ 		    "dvfs big|little|g3d KHZ | dvfs boot | tmu [on] | audio [save [S]|clear] | wlan [scan]\n");
++		printf("A8SH: sensor hub (a8ssp=1): ssp | ssp on TYPE [MS] | ssp off TYPE | ssp dump\n");
+ 		printf("A8SH: looking: tee NAME,NAME|- (stderr and log of those programs, "
+ 		    "from their next start) | sample NAME|PID [N]\n");
+ 		printf("A8SH: fixinto NAME,NAME|- (the fix library into those too) | "
+@@ -2136,6 +2138,8 @@ a8s_command(const char *line)
+ 		a8_tmu_command(rest);
+ 	} else if (a8s_word(line, "audio", &rest)) {
+ 		a8_audio_command(rest);
++	} else if (a8s_word(line, "ssp", &rest)) {
++		a8_ssp_command(rest);
+ 	} else if (a8s_word(line, "wlan", &rest)) {
+ 		a5xelte_wlan_command(rest);
+ 	} else if (a8s_word(line, "tee", &rest)) {
+diff --git a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
+new file mode 100644
+index 0000000..24b5265
+--- /dev/null
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -0,0 +1,777 @@
++/*
++ * 0245 (P12b sensors, steps 1-4): the A8's sensor hub (SSP, an STM32F410 on SPI4) from the
++ * kernel, polled, console only (no HID services yet; research\p12b-sensors-plan.md sec 3, 5, 6).
++ *
++ * Only with boot-arg a8ssp=1 (default 0: nothing is mapped or touched).  a8ssp=2 maps the
++ * windows for the console "ssp dump" and does nothing else (no pin write, no thread).
++ * Rules kept here: no clock/voltage/PMIC/regulator write (the CMU registers are only read and
++ * logged); the MCU is NOT reset (the vendor driver does not either; boot-arg a8ssp_reset=1
++ * pulses rst for a test), BOOT0 is driven low and never high, no MCU flash write; the first
++ * reads of every window go through a8_probe_read32; no interrupts (mcu_int1 is polled every
++ * 10 ms); every length from the MCU is checked; every wait has a timeout; with no answer the
++ * driver logs once and idles.  Physical 0x10800000-0x10afffff is never touched.
++ *
++ * One thread does all SPI traffic; the console only leaves a one-word request for it.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern bool a8_probe_read32(vm_offset_t va, uint32_t *value, uint32_t *esr);    /* sleh.c */
++
++void a8_ssp_init(void);
++void a8_ssp_command(const char *args);
++
++/* Windows (all outside 0x10800000-0x10afffff) */
++#define SSP_SPI_PA      0x13980000u     /* SPI4 (USI2_CH0) */
++#define SSP_TOP_PA      0x139b0000u     /* pin controller TOP */
++#define SSP_ALIVE_PA    0x11cb0000u     /* pin controller ALIVE */
++#define SSP_USI_PA      0x10032000u     /* USI2 mode reg at +0x008 (read only) */
++#define SSP_CMUTOP_PA   0x12060000u
++#define SSP_CMUPERI_PA  0x10010000u
++#define SSP_WIN         0x4000u         /* CMU windows; others use one page */
++
++/* s3c64xx-style SPI registers */
++#define SPI_CH_CFG      0x00u
++#define SPI_CLK_CFG     0x04u
++#define SPI_MODE_CFG    0x08u
++#define SPI_CS_REG      0x0cu
++#define SPI_STATUS      0x14u
++#define SPI_TX_DATA     0x18u
++#define SPI_RX_DATA     0x1cu
++#define SPI_PACKET_CNT  0x20u
++#define SPI_PENDING_CLR 0x24u
++#define SPI_SWAP_CFG    0x28u
++#define SPI_FB_CLK      0x2cu
++#define CH_TX_ON        (1u << 0)
++#define CH_RX_ON        (1u << 1)
++#define CH_CPHA         (1u << 2)       /* SPI mode 1: CPOL 0, CPHA 1 */
++#define CH_SW_RST       (1u << 5)
++#define CLK_ENCLK       (1u << 8)
++#define CS_INACTIVE     (1u << 0)       /* manual chip select, bit0 = level */
++#define PKT_EN          (1u << 16)
++#define ST_RXLVL(s)     (((s) >> 15) & 0x1ffu)
++#define SPI_CHUNK       32u
++
++/* Pins: bank offset in its controller, pin number.  CON 4 bits/pin at +0, DAT at +4. */
++#define GPA1_OFF        0x060u          /* ALIVE; a5xelte_keys.c */
++#define GPG1_OFF        0x140u          /* TOP; a5xelte_panel.c */
++#define GPG3_OFF        0x180u          /* TOP; INFERRED from dtsi order, unverified */
++#define GPP7_OFF        0x100u          /* TOP */
++#define GPP8_OFF        0x120u          /* TOP */
++#define PIN_INT1        2u              /* gpa1-2 mcu_int1 */
++#define PIN_INT2        3u              /* gpa1-3 mcu_int2 */
++#define PIN_APINT       6u              /* gpg1-6 ap_int, active low */
++#define PIN_BOOT0       3u              /* gpg1-3 */
++#define PIN_RST         5u              /* gpg3-5 */
++
++/* Protocol */
++#define CMD_ADD         0
++#define CMD_REMOVE      1
++#define CMD_SETVALUE    3
++#define CMD_GETVALUE    4
++#define CMD_REPORT      5
++#define TYPE_MCU        255
++#define SUB_AP_RESUME   1
++#define SUB_SENSOR_AXIS 26
++#define SUB_SCAN_RESULT 27
++#define SUB_VERSION     12
++#define CMD_LEN         64u
++#define MAX_PAYLOAD     59u
++#define MAX_FRAME       1024u           /* longest MCU frame body we accept */
++#define INT2_TIMEOUT_MS 1500u
++#define ANSWER_MS       1000u
++#define PRINT_SAMPLES   24
++
++static struct {
++	vm_offset_t     spi, top, alive, usi, cmut, cmup;
++	int             mode;           /* a8ssp value */
++	volatile int    state;          /* 0 off, 1 idle/mapped, 2 init, 3 running, 4 no answer */
++	uint32_t        pre;
++	uint64_t        mask;
++	uint32_t        rev;
++	bool            have_mask, have_rev;
++	volatile uint32_t req;          /* 0 none, else 1 + cmd */
++	volatile uint32_t req_type, req_ms;
++	volatile int    print_type;
++	volatile int    print_left;
++	uint64_t        frames, answers, unmatched, bad, timeouts, spi_to, unparsed;
++	uint64_t        samples[32];
++	uint32_t        bad_logged;
++	uint8_t         frame[MAX_FRAME];
++	uint8_t         scratch[MAX_FRAME];
++} ssp;
++
++static int ssp_sleep_ev;
++
++static void
++ssp_sleep_ms(uint32_t ms)
++{
++	uint64_t dl;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
++	(void)assert_wait_deadline(&ssp_sleep_ev, THREAD_UNINT, dl);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static inline uint32_t
++rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dmb oshst" ::: "memory");
++}
++
++/* a safe read: false (and 0) if the bus refused it */
++static bool
++prd(vm_offset_t base, uint32_t off, uint32_t *v, uint32_t *esr)
++{
++	*v = 0;
++	return a8_probe_read32(base + off, v, esr);
++}
++
++/* ---- GPIO ---- */
++static void
++gpio_func(vm_offset_t base, uint32_t bank, uint32_t pin, uint32_t func)
++{
++	uint32_t c = rd(base, bank);
++
++	c &= ~(0xfu << (pin * 4));
++	c |= (func & 0xfu) << (pin * 4);
++	wr(base, bank, c);
++}
++
++static void
++gpio_set(vm_offset_t base, uint32_t bank, uint32_t pin, uint32_t v)
++{
++	uint32_t d = rd(base, bank + 4);
++
++	d = v ? (d | (1u << pin)) : (d & ~(1u << pin));
++	wr(base, bank + 4, d);
++}
++
++static uint32_t
++gpio_get(vm_offset_t base, uint32_t bank, uint32_t pin)
++{
++	return (rd(base, bank + 4) >> pin) & 1u;
++}
++
++/* ---- SPI4, polled, mode 1, manual chip select, byte frames ---- */
++static void
++spi_flush(void)
++{
++	uint32_t ch = rd(ssp.spi, SPI_CH_CFG);
++
++	wr(ssp.spi, SPI_CH_CFG, ch | CH_SW_RST);
++	wr(ssp.spi, SPI_CH_CFG, ch & ~(CH_SW_RST | CH_TX_ON | CH_RX_ON));
++	wr(ssp.spi, SPI_PENDING_CLR, 0x1fu);
++}
++
++static void
++spi_setup(void)
++{
++	uint32_t clk = rd(ssp.spi, SPI_CLK_CFG);
++
++	spi_flush();
++	wr(ssp.spi, SPI_CH_CFG, CH_CPHA);
++	clk = (clk & ~0xffu) | (ssp.pre & 0xffu) | CLK_ENCLK;
++	wr(ssp.spi, SPI_CLK_CFG, clk);
++	wr(ssp.spi, SPI_MODE_CFG, 0);                   /* byte, no DMA */
++	wr(ssp.spi, SPI_CS_REG, CS_INACTIVE);           /* manual */
++}
++
++/* full duplex n bytes; tx NULL sends zeros, rx NULL drops.  false on timeout. */
++static bool
++spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t n)
++{
++	uint32_t done = 0;
++	bool ok = true;
++
++	wr(ssp.spi, SPI_CS_REG, 0);                     /* assert */
++	while (done < n && ok) {
++		uint32_t k = n - done, i, t;
++
++		if (k > SPI_CHUNK) {
++			k = SPI_CHUNK;
++		}
++		wr(ssp.spi, SPI_PACKET_CNT, PKT_EN | k);
++		wr(ssp.spi, SPI_CH_CFG, CH_CPHA | CH_TX_ON | CH_RX_ON);
++		for (i = 0; i < k; i++) {
++			wr(ssp.spi, SPI_TX_DATA, tx ? tx[done + i] : 0u);
++		}
++		for (t = 0; ST_RXLVL(rd(ssp.spi, SPI_STATUS)) < k; t++) {
++			if (t > 20000) {
++				ok = false;
++				break;
++			}
++			delay(1);
++		}
++		if (ok) {
++			for (i = 0; i < k; i++) {
++				uint8_t b = (uint8_t)rd(ssp.spi, SPI_RX_DATA);
++
++				if (rx) {
++					rx[done + i] = b;
++				}
++			}
++		}
++		spi_flush();
++		done += k;
++	}
++	wr(ssp.spi, SPI_CS_REG, CS_INACTIVE);
++	if (!ok) {
++		ssp.spi_to++;
++	}
++	return ok;
++}
++
++/* ---- protocol ---- */
++static bool
++wait_int2(uint32_t level)
++{
++	for (uint32_t t = 0; t <= INT2_TIMEOUT_MS; t += 3) {
++		if (gpio_get(ssp.alive, GPA1_OFF, PIN_INT2) == level) {
++			return true;
++		}
++		ssp_sleep_ms(3);
++	}
++	return false;
++}
++
++static bool
++ssp_send(uint8_t cmd, uint8_t type, uint8_t sub, const void *payload, uint32_t len)
++{
++	uint8_t buf[CMD_LEN];
++	bool ok;
++
++	if (len > MAX_PAYLOAD) {
++		return false;
++	}
++	memset(buf, 0, sizeof(buf));
++	buf[0] = cmd;
++	buf[1] = type;
++	buf[2] = sub;
++	buf[3] = (uint8_t)len;
++	buf[4] = (uint8_t)(len >> 8);
++	if (len) {
++		memcpy(&buf[5], payload, len);
++	}
++	gpio_set(ssp.top, GPG1_OFF, PIN_APINT, 0);
++	if (!wait_int2(0)) {
++		gpio_set(ssp.top, GPG1_OFF, PIN_APINT, 1);
++		ssp.timeouts++;
++		return false;
++	}
++	ok = spi_xfer(buf, NULL, CMD_LEN);
++	gpio_set(ssp.top, GPG1_OFF, PIN_APINT, 1);
++	if (!wait_int2(1)) {
++		ssp.timeouts++;
++		ok = false;
++	}
++	return ok;
++}
++
++static struct {
++	bool            active, done;
++	uint8_t         cmd, type, sub;
++	uint8_t         *buf;
++	uint32_t        cap, got;
++} pend;
++
++static const uint8_t ssp_sample_size[32] = {
++	[1] = 6, [2] = 7, [4] = 6, [5] = 18, [6] = 6, [8] = 2,
++};
++
++static int16_t
++s16at(const uint8_t *p)
++{
++	return (int16_t)(uint16_t)(p[0] | (p[1] << 8));
++}
++
++static uint32_t
++u32at(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static void
++ssp_print_sample(uint8_t type, const uint8_t *s, uint32_t dt)
++{
++	switch (type) {
++	case 1: case 2: case 4:
++		printf("JACKPOTLTE SSP: type %u x=%d y=%d z=%d dt=%u us\n", type, s16at(s),
++		    s16at(s + 2), s16at(s + 4), dt);
++		break;
++	case 5:
++		printf("JACKPOTLTE SSP: light lux=%u cct=%d dt=%u us\n", u32at(s), (int32_t)u32at(s + 4), dt);
++		break;
++	case 8:
++		printf("JACKPOTLTE SSP: prox state=%u raw=%u dt=%u us\n", s[0], s[1], dt);
++		break;
++	default:
++		printf("JACKPOTLTE SSP: type %u first=%02x%02x%02x%02x dt=%u us\n", type, s[0], s[1], s[2],
++		    s[3], dt);
++		break;
++	}
++}
++
++/* one data frame: len bytes in ssp.frame, all bounds checked */
++static void
++ssp_parse(uint32_t len)
++{
++	uint32_t p = 0;
++
++	while (p < len) {
++		uint8_t ins = ssp.frame[p++];
++
++		if (ins == 0x37) {
++			uint8_t type;
++			uint32_t count, sz, i;
++
++			if (len - p < 3) {
++				break;
++			}
++			type = ssp.frame[p];
++			count = (uint32_t)ssp.frame[p + 1] | ((uint32_t)ssp.frame[p + 2] << 8);
++			p += 3;
++			sz = type < 32 ? ssp_sample_size[type] : 0u;
++			if (sz == 0 || count == 0 || (uint64_t)count * (sz + 4u) > (uint64_t)(len - p)) {
++				ssp.unparsed++;
++				break;
++			}
++			for (i = 0; i < count; i++) {
++				const uint8_t *s = &ssp.frame[p];
++				uint32_t dt = u32at(s + sz);
++
++				ssp.samples[type]++;
++				if (ssp.print_type == type && ssp.print_left > 0) {
++					ssp.print_left--;
++					ssp_print_sample(type, s, dt);
++				}
++				p += sz + 4u;
++			}
++		} else {
++			if (ins == 0x07) {
++				printf("JACKPOTLTE SSP: MCU says RESET (not re-initialised in this draft)\n");
++			}
++			ssp.unparsed++;     /* other records: length rules not read yet, stop */
++			break;
++		}
++	}
++}
++
++/* Read what the MCU offers if mcu_int1 is low.  true if a frame was handled. */
++static bool
++ssp_rx(void)
++{
++	uint8_t h[5];
++	uint32_t len, want;
++
++	if (gpio_get(ssp.alive, GPA1_OFF, PIN_INT1) != 0) {
++		return false;
++	}
++	if (!spi_xfer(NULL, h, sizeof(h))) {
++		return false;
++	}
++	len = (uint32_t)h[3] | ((uint32_t)h[4] << 8);
++	if (h[0] > CMD_REPORT || len > MAX_FRAME || (h[0] == 0xff && h[1] == 0xff)) {
++		ssp.bad++;
++		if (ssp.bad_logged++ < 8) {
++			printf("JACKPOTLTE SSP: bad header %02x %02x %02x len %u\n", h[0], h[1], h[2], len);
++		}
++		return true;
++	}
++	ssp.frames++;
++	if (h[0] == CMD_REPORT) {
++		if (len && spi_xfer(NULL, ssp.frame, len)) {
++			ssp_parse(len);
++		}
++		return true;
++	}
++	want = (h[0] == CMD_GETVALUE) ? len : 1u;
++	if (pend.active && !pend.done && pend.cmd == h[0] && pend.type == h[1] && pend.sub == h[2]) {
++		uint32_t keep = want < pend.cap ? want : pend.cap;
++
++		if (want == 0 || spi_xfer(NULL, ssp.scratch, want)) {
++			if (keep) {
++				memcpy(pend.buf, ssp.scratch, keep);
++			}
++			pend.got = keep;
++			pend.done = true;
++			ssp.answers++;
++		}
++	} else {
++		ssp.unmatched++;
++		if (want) {
++			(void)spi_xfer(NULL, ssp.scratch, want);
++		}
++	}
++	return true;
++}
++
++/* command + wait for its answer; returns bytes answered, -1 on no answer */
++static int
++ssp_cmd(uint8_t cmd, uint8_t type, uint8_t sub, const void *payload, uint32_t len,
++    void *ans, uint32_t cap)
++{
++	uint8_t one;
++
++	pend.active = false;
++	pend.cmd = cmd;
++	pend.type = type;
++	pend.sub = sub;
++	pend.buf = ans ? (uint8_t *)ans : &one;
++	pend.cap = ans ? cap : 1u;
++	pend.got = 0;
++	pend.done = false;
++	pend.active = true;
++	if (!ssp_send(cmd, type, sub, payload, len)) {
++		pend.active = false;
++		return -1;
++	}
++	for (uint32_t t = 0; t < ANSWER_MS && !pend.done; t += 2) {
++		if (!ssp_rx()) {
++			ssp_sleep_ms(2);
++		}
++	}
++	pend.active = false;
++	if (!pend.done) {
++		ssp.timeouts++;
++		return -1;
++	}
++	return (int)pend.got;
++}
++
++static void
++ssp_le32(uint8_t *b, uint32_t v)
++{
++	b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); b[2] = (uint8_t)(v >> 16); b[3] = (uint8_t)(v >> 24);
++}
++
++/* vendor initialize_mcu, the parts agentB documented (no mag matrix / light coefficients yet) */
++static bool
++ssp_start(void)
++{
++	static const uint8_t pos[3][2] = { { 1, 7 }, { 4, 7 }, { 2, 5 } };
++	uint8_t b[8];
++	int n;
++
++	for (int i = 0; i < 3; i++) {
++		uint8_t v[4];
++
++		ssp_le32(v, pos[i][1]);
++		if (ssp_cmd(CMD_SETVALUE, pos[i][0], SUB_SENSOR_AXIS, v, 4, NULL, 0) < 0) {
++			printf("JACKPOTLTE SSP: no answer to SENSOR_AXIS type %u\n", pos[i][0]);
++			return false;
++		}
++	}
++	n = ssp_cmd(CMD_GETVALUE, TYPE_MCU, SUB_SCAN_RESULT, NULL, 0, b, sizeof(b));
++	if (n != 8) {
++		printf("JACKPOTLTE SSP: scan result answer %d (want 8)\n", n);
++		return false;
++	}
++	ssp.mask = (uint64_t)u32at(b) | ((uint64_t)u32at(b + 4) << 32);
++	ssp.have_mask = true;
++	n = ssp_cmd(CMD_GETVALUE, TYPE_MCU, SUB_VERSION, NULL, 0, b, 4);
++	if (n == 4) {
++		ssp.rev = u32at(b);
++		ssp.have_rev = true;
++	}
++	if (ssp_cmd(CMD_SETVALUE, TYPE_MCU, SUB_AP_RESUME, NULL, 0, NULL, 0) < 0) {
++		printf("JACKPOTLTE SSP: no answer to AP_RESUME (carrying on)\n");
++	}
++	printf("JACKPOTLTE SSP: rev %u, sensors 0x%llx\n", ssp.rev, (unsigned long long)ssp.mask);
++	return true;
++}
++
++static void
++ssp_pins(void)
++{
++	/* SPI pins: function 2 (gpp8-0 CS, gpp8-1 clk, gpp7-0 miso, gpp7-1 mosi; CS is driven by
++	 * the controller's manual CS_REG bit, so it must be the SPI function) */
++	gpio_func(ssp.top, GPP8_OFF, 0, 2);
++	gpio_func(ssp.top, GPP8_OFF, 1, 2);
++	gpio_func(ssp.top, GPP7_OFF, 0, 2);
++	gpio_func(ssp.top, GPP7_OFF, 1, 2);
++	gpio_func(ssp.alive, GPA1_OFF, PIN_INT1, 0);
++	gpio_func(ssp.alive, GPA1_OFF, PIN_INT2, 0);
++	gpio_set(ssp.top, GPG1_OFF, PIN_APINT, 1);
++	gpio_func(ssp.top, GPG1_OFF, PIN_APINT, 1);
++	gpio_set(ssp.top, GPG1_OFF, PIN_BOOT0, 0);
++	gpio_func(ssp.top, GPG1_OFF, PIN_BOOT0, 1);
++}
++
++static void
++ssp_request(uint32_t cmd, uint32_t type, uint32_t ms)
++{
++	uint8_t v[8];
++	int r;
++
++	if (cmd == CMD_ADD) {
++		ssp_le32(v, ms);
++		ssp_le32(v + 4, 0);
++		r = ssp_cmd(CMD_ADD, (uint8_t)type, 0, v, 8, NULL, 0);
++	} else {
++		ssp_le32(v, ms);
++		r = ssp_cmd(CMD_REMOVE, (uint8_t)type, 0, v, 4, NULL, 0);
++	}
++	printf("JACKPOTLTE SSP: %s type %u -> %d\n", cmd == CMD_ADD ? "on" : "off", type, r);
++}
++
++static void
++ssp_thread(void *arg, wait_result_t w)
++{
++	(void)arg; (void)w;
++	ssp_sleep_ms(500);
++	ssp_pins();
++	if (ssp.mode == 1) {
++		uint32_t reset = 0;
++
++		(void)PE_parse_boot_argn("a8ssp_reset", &reset, sizeof(reset));
++		if (reset == 1) {
++			printf("JACKPOTLTE SSP: a8ssp_reset=1: pulsing rst\n");
++			gpio_set(ssp.top, GPG3_OFF, PIN_RST, 0);
++			gpio_func(ssp.top, GPG3_OFF, PIN_RST, 1);
++			ssp_sleep_ms(10);
++			gpio_set(ssp.top, GPG3_OFF, PIN_RST, 1);
++			ssp_sleep_ms(1000);
++		}
++	}
++	spi_setup();
++	ssp.state = 2;
++	for (int i = 0; i < 8 && ssp_rx(); i++) {
++		/* drain what the MCU already queued */
++	}
++	if (ssp_start()) {
++		ssp.state = 3;
++	} else {
++		ssp.state = 4;
++		printf("JACKPOTLTE SSP: no answer from the MCU; idling (console: ssp dump)\n");
++	}
++	for (;;) {
++		uint32_t r = ssp.req;
++
++		if (r != 0 && ssp.state == 3) {
++			ssp_request(r - 1u, ssp.req_type, ssp.req_ms);
++		}
++		ssp.req = 0;
++		for (int i = 0; i < 8 && ssp_rx(); i++) {
++			/* bounded burst */
++		}
++		ssp_sleep_ms(10);
++	}
++}
++
++/* ---- init, console ---- */
++static const char *const ssp_states[] = { "off", "mapped only", "starting", "running", "no answer" };
++
++static void
++ssp_status(void)
++{
++	printf("JACKPOTLTE SSP: state %s, mask %s0x%llx, rev %s%u, frames %llu answers %llu "
++	    "unmatched %llu bad %llu timeouts %llu spi_timeouts %llu unparsed %llu\n",
++	    ssp_states[ssp.state], ssp.have_mask ? "" : "(none) ", (unsigned long long)ssp.mask,
++	    ssp.have_rev ? "" : "(none) ", ssp.rev, (unsigned long long)ssp.frames,
++	    (unsigned long long)ssp.answers, (unsigned long long)ssp.unmatched,
++	    (unsigned long long)ssp.bad, (unsigned long long)ssp.timeouts,
++	    (unsigned long long)ssp.spi_to, (unsigned long long)ssp.unparsed);
++	for (uint32_t t = 0; t < 32; t++) {
++		if (ssp.samples[t]) {
++			printf("JACKPOTLTE SSP: type %u samples %llu\n", t, (unsigned long long)ssp.samples[t]);
++		}
++	}
++}
++
++static void
++ssp_dump_win(const char *name, vm_offset_t base, const uint32_t *offs, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t v, esr = 0;
++
++		if (prd(base, offs[i], &v, &esr)) {
++			printf("JACKPOTLTE SSP: %s+%#x = %#x\n", name, offs[i], v);
++		} else {
++			printf("JACKPOTLTE SSP: %s+%#x refused (esr %#x)\n", name, offs[i], esr);
++		}
++	}
++}
++
++static void
++ssp_dump(void)
++{
++	static const uint32_t spi[] = { 0x00, 0x04, 0x08, 0x0c, 0x14, 0x20, 0x28, 0x2c };
++	static const uint32_t a1[] = { GPA1_OFF, GPA1_OFF + 4, GPA1_OFF + 8 };
++	static const uint32_t g1[] = { GPG1_OFF, GPG1_OFF + 4 };
++	static const uint32_t g3[] = { GPG3_OFF, GPG3_OFF + 4 };
++	static const uint32_t p7[] = { GPP7_OFF, GPP7_OFF + 4 };
++	static const uint32_t p8[] = { GPP8_OFF, GPP8_OFF + 4 };
++	static const uint32_t usi[] = { 0x008 };
++	static const uint32_t cmut[] = { 0x1078, 0x2098, 0x1894 };
++	static const uint32_t cmup[] = { 0x0200, 0x2094, 0x2098 };
++
++	if (ssp.spi == 0) {
++		printf("JACKPOTLTE SSP: off (boot-arg a8ssp=1, or 2 for dump only)\n");
++		return;
++	}
++	ssp_dump_win("SPI4", ssp.spi, spi, sizeof(spi) / sizeof(spi[0]));
++	ssp_dump_win("GPA1", ssp.alive, a1, sizeof(a1) / sizeof(a1[0]));
++	ssp_dump_win("GPG1", ssp.top, g1, sizeof(g1) / sizeof(g1[0]));
++	ssp_dump_win("GPG3", ssp.top, g3, sizeof(g3) / sizeof(g3[0]));
++	ssp_dump_win("GPP7", ssp.top, p7, sizeof(p7) / sizeof(p7[0]));
++	ssp_dump_win("GPP8", ssp.top, p8, sizeof(p8) / sizeof(p8[0]));
++	ssp_dump_win("USI2", ssp.usi, usi, sizeof(usi) / sizeof(usi[0]));
++	ssp_dump_win("CMU_TOP", ssp.cmut, cmut, sizeof(cmut) / sizeof(cmut[0]));
++	ssp_dump_win("CMU_PERI", ssp.cmup, cmup, sizeof(cmup) / sizeof(cmup[0]));
++}
++
++static bool
++ssp_num(const char **s, uint32_t *out)
++{
++	uint64_t v = 0;
++	const char *p = *s;
++
++	while (*p == ' ') {
++		p++;
++	}
++	if (*p < '0' || *p > '9') {
++		return false;
++	}
++	while (*p >= '0' && *p <= '9') {
++		v = v * 10 + (uint64_t)(*p - '0');
++		if (v > 0xffffffu) {
++			return false;
++		}
++		p++;
++	}
++	*s = p;
++	*out = (uint32_t)v;
++	return true;
++}
++
++static bool
++ssp_is(const char *s, const char *w)
++{
++	size_t n = strlen(w);
++
++	return strncmp(s, w, n) == 0 && (s[n] == 0 || s[n] == ' ');
++}
++
++void
++a8_ssp_command(const char *args)
++{
++	uint32_t type, ms = 100;
++
++	while (*args == ' ') {
++		args++;
++	}
++	if (*args == 0 || ssp_is(args, "state") || ssp_is(args, "mask") || ssp_is(args, "rev")) {
++		ssp_status();
++	} else if (ssp_is(args, "dump")) {
++		ssp_dump();
++	} else if (ssp_is(args, "on") || ssp_is(args, "off")) {
++		bool on = args[1] == 'n';
++		const char *p = args + (on ? 2 : 3);
++
++		if (ssp.state != 3) {
++			printf("JACKPOTLTE SSP: not running (state %s)\n", ssp_states[ssp.state]);
++			return;
++		}
++		if (!ssp_num(&p, &type) || type > 31) {
++			printf("JACKPOTLTE SSP: ssp on TYPE [MS] | ssp off TYPE (TYPE 0..31)\n");
++			return;
++		}
++		if (on && ssp_num(&p, &ms) && (ms == 0 || ms > 60000)) {
++			ms = 100;
++		}
++		if (ssp.req != 0) {
++			printf("JACKPOTLTE SSP: busy, try again\n");
++			return;
++		}
++		ssp.req_type = type;
++		ssp.req_ms = on ? ms : 0u;
++		if (on) {
++			ssp.print_type = (int)type;
++			ssp.print_left = PRINT_SAMPLES;
++		} else if (ssp.print_type == (int)type) {
++			ssp.print_left = 0;
++		}
++		__atomic_store_n(&ssp.req, on ? 1u + CMD_ADD : 1u + CMD_REMOVE, __ATOMIC_RELEASE);
++		printf("JACKPOTLTE SSP: %s type %u queued (first %d samples are printed)\n", on ? "on" : "off",
++		    type, PRINT_SAMPLES);
++	} else {
++		printf("JACKPOTLTE SSP: ssp | ssp state|mask|rev | ssp on TYPE [MS] | ssp off TYPE | ssp dump\n");
++	}
++}
++
++static vm_offset_t
++ssp_map(uint32_t pa, uint32_t size, const char *name)
++{
++	vm_offset_t va = ml_io_map(pa, size);
++
++	if (va == 0) {
++		printf("JACKPOTLTE SSP: %s map failed\n", name);
++	}
++	return va;
++}
++
++void
++a8_ssp_init(void)
++{
++	int on = 0;
++	uint32_t v, esr = 0, pre = 6;
++	thread_t th;
++
++	(void)PE_parse_boot_argn("a8ssp", &on, sizeof(on));
++	if (on != 1 && on != 2) {
++		printf("JACKPOTLTE SSP: off (a8ssp=1 starts the sensor hub driver, 2 maps for ssp dump)\n");
++		return;
++	}
++	ssp.mode = on;
++	ssp.spi = ssp_map(SSP_SPI_PA, 0x1000, "SPI4");
++	ssp.top = ssp_map(SSP_TOP_PA, 0x1000, "TOP");
++	ssp.alive = ssp_map(SSP_ALIVE_PA, 0x1000, "ALIVE");
++	ssp.usi = ssp_map(SSP_USI_PA, 0x1000, "USI2");
++	ssp.cmut = ssp_map(SSP_CMUTOP_PA, SSP_WIN, "CMU_TOP");
++	ssp.cmup = ssp_map(SSP_CMUPERI_PA, SSP_WIN, "CMU_PERI");
++	if (!ssp.spi || !ssp.top || !ssp.alive || !ssp.usi || !ssp.cmut || !ssp.cmup) {
++		ssp.spi = 0;
++		return;
++	}
++	/* first reads, all through the probe: a bad address must not panic */
++	if (!prd(ssp.spi, SPI_CH_CFG, &v, &esr) || !prd(ssp.top, GPP8_OFF, &v, &esr) ||
++	    !prd(ssp.alive, GPA1_OFF, &v, &esr) || !prd(ssp.top, GPG1_OFF, &v, &esr) ||
++	    !prd(ssp.top, GPG3_OFF, &v, &esr)) {
++		printf("JACKPOTLTE SSP: first register read refused (esr %#x); driver stays off\n", esr);
++		ssp.spi = 0;
++		return;
++	}
++	ssp.state = 1;
++	printf("JACKPOTLTE SSP: windows mapped (mode %d); clock registers are only read\n", on);
++	ssp_dump();
++	if (prd(ssp.spi, SPI_CLK_CFG, &v, &esr) && (v & CLK_ENCLK)) {
++		pre = v & 0xffu;        /* keep what S-Boot left */
++	}
++	(void)PE_parse_boot_argn("a8ssp_pre", &pre, sizeof(pre));
++	ssp.pre = pre & 0xffu;
++	printf("JACKPOTLTE SSP: SPI4 prescaler %u (a8ssp_pre overrides; source clock rate not verified)\n",
++	    ssp.pre);
++	if (on == 1 && kernel_thread_start(ssp_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else if (on == 1) {
++		printf("JACKPOTLTE SSP: thread start failed\n");
++	}
++}
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index cdca76c..9bb9ea5 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1061,6 +1061,12 @@ bsd_init(void)
+ 
+ 		a8_audio_init();
+ 	}
++	/* 0245: sensor hub (SSP) on SPI4, polled (a8ssp=1) */
++	{
++		extern void a8_ssp_init(void);
++
++		a8_ssp_init();
++	}
+ #endif
+ 	bsd_init_kprintf("calling bsd_utaskbootstrap\n");
+ 	bsd_utaskbootstrap();
