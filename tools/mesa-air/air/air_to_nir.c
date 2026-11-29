@@ -131,6 +131,22 @@ air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val)
    _mesa_hash_table_insert(c->values, v, val);
 }
 
+static bool
+air_odd_int_width(unsigned bits)
+{
+   return bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64;
+}
+
+static bool
+air_type_odd_int(const struct air_type *t)
+{
+   if (!t)
+      return false;
+   if (t->kind == AIR_TYPE_VECTOR)
+      t = t->elem;
+   return t->kind == AIR_TYPE_INT && t->bits > 1 && t->bits < 64 && air_odd_int_width(t->bits);
+}
+
 unsigned
 air_nir_bit_size(struct air_ctx *c, const struct air_type *t)
 {
@@ -148,6 +164,12 @@ air_nir_bit_size(struct air_ctx *c, const struct air_type *t)
     * returned so that the instruction under construction stays well formed
     * while the error just set discards the shader.
     */
+   /* 11-29: an odd-width integer (LLVM's i31 / i2 from a trunc feeding a switch,
+    * SceneKit's compute_sh*_from_cubemap and standard_frag) is carried zero-extended
+    * in the next width NIR has. translate_instruction lets it through only the
+    * operations for which that is exact (air_odd_int_ok); the rest still refuse. */
+   if (air_type_odd_int(t))
+      return bits < 8 ? 8 : bits < 16 ? 16 : bits < 32 ? 32 : 64;
    if (bits != 1 && bits != 8 && bits != 16 && bits != 32 && bits != 64) {
       /* Zero is a different fact wearing the same symptom, and saying so in one
        * message made 79 modules read as carrying a 0-bit integer when what they
@@ -287,6 +309,8 @@ scalar_constant(struct air_ctx *c, const struct air_type *t, uint64_t bits)
       default: break;
       }
    }
+   if (t->kind == AIR_TYPE_INT && air_type_odd_int(t))
+      return nir_imm_intN_t(&c->b, bits & BITFIELD64_MASK(n), air_nir_bit_size(c, t));
    return nir_imm_intN_t(&c->b, bits, MAX2(n, 1));
 }
 
@@ -2466,11 +2490,18 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    switch (in->sub) {
    case AIR_CAST_TRUNC:
       res = bits == 1 ? nir_i2b(&c->b, nir_iand_imm(&c->b, x, 1)) : nir_u2uN(&c->b, x, bits);
+      if (air_type_odd_int(dt))   /* keep the odd width zero-extended */
+         res = nir_iand_imm(&c->b, res, BITFIELD64_MASK(air_type_scalar(dt)->bits));
       break;
    case AIR_CAST_ZEXT:
       res = x->bit_size == 1 ? nir_b2iN(&c->b, x, bits) : nir_u2uN(&c->b, x, bits);
       break;
    case AIR_CAST_SEXT:
+      if (air_type_odd_int(in->operands[0]->type)) {
+         /* from bit N-1 of the zero-extended container */
+         unsigned sh = x->bit_size - air_type_scalar(in->operands[0]->type)->bits;
+         x = nir_ishr_imm(&c->b, nir_ishl_imm(&c->b, x, sh), sh);
+      }
       res = x->bit_size == 1 ? nir_ineg(&c->b, nir_b2iN(&c->b, x, bits))
                              : nir_i2iN(&c->b, x, bits);
       break;
@@ -2678,6 +2709,26 @@ air_value_kind_name(const struct air_value *v)
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
+   /* odd-width integers: only where carrying them zero-extended is exact */
+   bool odd = air_type_odd_int(in->base.type);
+   for (unsigned i = 0; i < in->num_operands && !odd; i++)
+      odd = in->operands[i] && air_type_odd_int(in->operands[i]->type);
+   if (odd) {
+      bool ok = (in->op == AIR_OP_CAST && (in->sub == AIR_CAST_TRUNC || in->sub == AIR_CAST_ZEXT ||
+                                           in->sub == AIR_CAST_SEXT)) ||
+                (in->op == AIR_OP_CMP && (in->sub == AIR_ICMP_EQ || in->sub == AIR_ICMP_NE ||
+                                          in->sub == AIR_ICMP_UGT || in->sub == AIR_ICMP_UGE ||
+                                          in->sub == AIR_ICMP_ULT || in->sub == AIR_ICMP_ULE)) ||
+                (in->op == AIR_OP_BINOP && (in->sub == AIR_BINOP_AND || in->sub == AIR_BINOP_OR ||
+                                            in->sub == AIR_BINOP_XOR || in->sub == AIR_BINOP_LSHR)) ||
+                in->op == AIR_OP_SELECT || in->op == AIR_OP_PHI || in->op == AIR_OP_SWITCH ||
+                in->op == AIR_OP_BR || in->op == AIR_OP_RET;
+      if (!ok)
+         return air_error(c, "instruction: an odd-width integer (i%u) through opcode %u, "
+                             "where carrying it zero-extended would not be exact",
+                          air_type_odd_int(in->base.type) ? air_type_scalar(in->base.type)->bits : 0,
+                          in->op);
+   }
    switch (in->op) {
    case AIR_OP_BINOP:
       return translate_binop(c, in);
