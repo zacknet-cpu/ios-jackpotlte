@@ -1,0 +1,35 @@
+panfrost/bifrost (Redwood): ballot on Bifrost v6 (Mali-G71/G72) without WMASK, from CLPER_OLD.
+
+The Mali-G71 raises INSTR_INVALID_ENC (exception 0x51) on WMASK: QuartzCore's compute_apl_fast (nir_lower_subgroups'
+shuffle loop: ballot + CLZ + CLPER) faulted until the ballot was removed (0113 AIR_BI_NO_WMASK: the fault became a
+hang of the now endless loop; AIR_BI_NO_CLPER: still 0x51). The 4-lane ballot is the OR of four CLPER_OLD reads of
+(cond ? 1 << lane_id : 0); CLPER_OLD returns 0 for inactive lanes. Fault pointers were not clause starts (imprecise).
+
+diff -ru a/src/panfrost/compiler/bifrost_compile.c b/src/panfrost/compiler/bifrost_compile.c
+--- a/src/panfrost/compiler/bifrost_compile.c	2026-11-29 09:40:31.135579892 -0500
++++ b/src/panfrost/compiler/bifrost_compile.c	2026-11-29 09:40:31.194868893 -0500
+@@ -2076,6 +2076,24 @@
+          bi_mov_i32_to(b, dst, bi_imm_u32(1));
+          break;
+       }
++      /* Redwood: the Mali-G71 (Bifrost v6) cannot execute WMASK: QuartzCore's compute_apl_fast
++       * raised INSTR_INVALID_ENC (exception 0x51) until the ballot was taken out
++       * (AIR_BI_NO_WMASK -> a plain hang of the then endless loop; AIR_BI_NO_CLPER -> still
++       * 0x51), 11-29. On v6 the 4-lane ballot is built from CLPER_OLD instead: each lane
++       * offers (cond ? 1 << lane : 0) and the four lanes' offers are ORed. CLPER_OLD answers
++       * 0 for an inactive lane, so exactly the active lanes whose condition holds are set. */
++      if (b->shader->arch == 6) {
++         bi_index lane = bi_mov_i32(b, bi_fau(BIR_FAU_LANE_ID, false));
++         bi_index bit = bi_lshift_or_i32(b, bi_imm_u32(1), bi_zero(), bi_byte(lane, 0));
++         bi_index offer = bi_csel_i32(b, bi_src_index(&instr->src[0]), bi_zero(), bit,
++                                      bi_zero(), BI_CMPF_NE);
++         bi_index acc = bi_clper_old_i32(b, offer, bi_imm_u8(0));
++         for (unsigned l = 1; l < 4; ++l)
++            acc = bi_lshift_or_i32(b, bi_clper_old_i32(b, offer, bi_imm_u8(l)), acc,
++                                   bi_imm_u8(0));
++         bi_mov_i32_to(b, dst, acc);
++         break;
++      }
+       bi_wmask_to(b, dst, bi_src_index(&instr->src[0]), subgroup, 0);
+       break;
+    }
