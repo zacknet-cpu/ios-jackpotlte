@@ -1817,7 +1817,10 @@ main(int argc, char **argv)
     * VALUE a discarding shader leaves in the framebuffer, and that is a
     * question for the phone.
     */
-   if (fs->info.fs.uses_discard) {
+   /* 11-29: softpipe only. The Mali-G71's Bifrost has DISCARD and panfrost compiles demote
+    * (0106); refusing it there kept SpriteKit's discarding fragments off the GPU. */
+   bool software_screen = !strcmp(how, "software");
+   if (fs->info.fs.uses_discard && software_screen) {
       fprintf(stderr, "air_run: %s discards fragments, and this screen's TGSI "
                       "interpreter has no DEMOTE case at all (tgsi_exec.c), so it is "
                       "not run rather than run against the wrong thing\n", name);
@@ -1881,7 +1884,7 @@ main(int argc, char **argv)
       if (no_lanes)
          break;
    }
-   if (no_lanes) {
+   if (no_lanes && software_screen) {
       fprintf(stderr, "air_run: %s reads another lane (NIR's %s), and this screen's "
                       "TGSI interpreter implements none of the subgroup or quad "
                       "opcodes nir_to_tgsi emits for them, so it is not run rather "
