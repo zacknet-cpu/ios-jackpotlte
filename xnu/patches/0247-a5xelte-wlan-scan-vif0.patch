@@ -1,0 +1,28 @@
+# 0247 (P4): MLME-ADD-SCAN.req with vif 0, as the vendor driver sends it (mlme.c fapi_alloc(..., 0, ...);
+# the interface is named only by scan_id = (1 << 8) | 0). 0243/0246 sent vif 1 and got ADD-SCAN.cfm 0x800A
+# = FAPI_RESULTCODE_INVALID_VIRTUAL_INTERFACE_INDEX (tries 23, 25; try 26 showed vif 0 is invalid for ADD-VIF).
+# a8wlanscanvif=N overrides. Only with a8wifi=1 a8wlanstep=6 (Wi-Fi boots, user present).
+
+diff --git a/bsd/dev/a5xelte_wlan.c b/bsd/dev/a5xelte_wlan.c
+index b4cf8ac..ad4852d 100644
+--- a/bsd/dev/a5xelte_wlan.c
++++ b/bsd/dev/a5xelte_wlan.c
+@@ -560,7 +560,17 @@ a5w5_scan(void)
+ 	a5w5.scan_done = false;
+ 	a5w5_put16(req, SIG_ADD_SCAN_REQ);
+ 	a5w5_put16(req + 4, FAPI_TX_PID);
+-	a5w5_put16(req + 10, A5WLAN_VIF);
++	/* 0247: the vendor driver allocates MLME-ADD-SCAN.req with vif 0
++	 * (mlme.c: fapi_alloc(mlme_add_scan_req, MLME_ADD_SCAN_REQ, 0, ...); ADD-VIF passes
++	 * ifnum, DEL-SCAN 0 too); the interface is named only by scan_id = (ifnum << 8) |
++	 * SLSI_SCAN_HW_ID. vif 1 here got ADD-SCAN.cfm 0x800A (INVALID_VIRTUAL_INTERFACE_INDEX)
++	 * on 11-28/29. a8wlanscanvif=N sends N instead (old behaviour: 1). */
++	{
++		uint32_t scan_vif = 0;
++
++		(void)PE_parse_boot_argn("a8wlanscanvif", &scan_vif, sizeof(scan_vif));
++		a5w5_put16(req + 10, (uint16_t)(scan_vif <= 15 ? scan_vif : 0));
++	}
+ 	a5w5_put16(req + 12, A5WLAN_SCAN_ID);
+ 	a5w5_put16(req + 14, 0x0002);                   /* FAPI_SCANTYPE_FULL_SCAN */
+ 	memcpy(req + 16, a5wlan_mac, 6);
