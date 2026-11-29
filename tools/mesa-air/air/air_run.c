@@ -490,6 +490,99 @@ unsized_buffer_bytes(void)
    return v >= 16 && v <= (64u << 20) ? v : 65536u;
 }
 
+/* --selftest subgroup | shuffle (11-29): a compute shader built here with nir_builder, 16 threads
+ * (4x4), each writing eight words, to see what the subgroup primitives return on this GPU:
+ * the Mali-G71 cannot execute WMASK (Mesa 0114 builds the ballot from CLPER_OLD on v6), and the
+ * shuffle loops of compute_apl_fast and VideoProcessing's kernels then ran past the job timeout.
+ *   subgroup: [0] lane  [1] ballot(true)  [2] read_invocation(idx, 0)  [3] read_invocation(idx, 1)
+ *             [4] elect  [5] ballot(idx odd)  [6] subgroup_size  [7] idx
+ *   shuffle:  [0] lane  [1] shuffle(idx, (lane + 1) & 3)  [2] shuffle(idx, 0)  [3..7] idx */
+static const char *selftest;
+static bool finish_or_say_why(struct pipe_screen *screen, struct pipe_context *pipe,
+                              const char *what);
+
+static int
+run_selftest(struct pipe_screen *screen)
+{
+   const nir_shader_compiler_options *opts =
+      screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_COMPUTE);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts, "air_run_selftest");
+   b.shader->info.workgroup_size[0] = 4;
+   b.shader->info.workgroup_size[1] = 4;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 1;
+   nir_def *idx = nir_load_local_invocation_index(&b);
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *v[8];
+   bool shuffle = !strcmp(selftest, "shuffle");
+   if (!shuffle) {
+      v[0] = lane;
+      v[1] = nir_ballot(&b, 1, 32, nir_imm_true(&b));
+      v[2] = nir_read_invocation(&b, idx, nir_imm_int(&b, 0));
+      v[3] = nir_read_invocation(&b, idx, nir_imm_int(&b, 1));
+      v[4] = nir_b2i32(&b, nir_elect(&b, 1));
+      v[5] = nir_ballot(&b, 1, 32, nir_ieq_imm(&b, nir_iand_imm(&b, idx, 1), 1));
+      v[6] = nir_load_subgroup_size(&b);
+      v[7] = idx;
+   } else {
+      v[0] = lane;
+      v[1] = nir_shuffle(&b, idx, nir_iand_imm(&b, nir_iadd_imm(&b, lane, 1), 3));
+      v[2] = nir_shuffle(&b, idx, nir_imm_int(&b, 0));
+      for (unsigned i = 3; i < 8; i++)
+         v[i] = idx;
+   }
+   for (unsigned i = 0; i < 8; i++)
+      nir_store_ssbo(&b, v[i], nir_imm_int(&b, 0),
+                     nir_imul_imm(&b, nir_iadd_imm(&b, nir_imul_imm(&b, idx, 8), i), 4),
+                     .write_mask = 1, .align_mul = 4);
+   NIR_PASS(_, b.shader, nir_lower_system_values);
+   static const nir_lower_compute_system_values_options cso = { 0 };
+   NIR_PASS(_, b.shader, nir_lower_compute_system_values, &cso);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+   if (!pipe) {
+      fprintf(stderr, "air_run: selftest: no context\n");
+      return 1;
+   }
+   void *cso_state = pipe->create_compute_state(pipe, &(struct pipe_compute_state){
+      .ir_type = PIPE_SHADER_IR_NIR, .prog = b.shader });
+   if (!cso_state) {
+      fprintf(stderr, "air_run: selftest: the driver would not make the compute state\n");
+      return 1;
+   }
+   pipe->bind_compute_state(pipe, cso_state);
+   const unsigned words = 16 * 8;
+   uint32_t fill[16 * 8];
+   for (unsigned i = 0; i < words; i++)
+      fill[i] = 0xaaaaaaaau;
+   struct pipe_resource *buf = pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER,
+                                                  PIPE_USAGE_STAGING, sizeof(fill));
+   pipe_buffer_write(pipe, buf, 0, sizeof(fill), fill);
+   struct pipe_shader_buffer sb = { .buffer = buf, .buffer_size = sizeof(fill) };
+   pipe->set_shader_buffers(pipe, PIPE_SHADER_COMPUTE, 0, 1, &sb, 1);
+   pipe->launch_grid(pipe, &(struct pipe_grid_info){
+      .work_dim = 3, .block = { 4, 4, 1 }, .grid = { 1, 1, 1 } });
+   finish_or_say_why(screen, pipe, "selftest");
+   struct pipe_transfer *xfer;
+   uint32_t *p = pipe_buffer_map(pipe, buf, PIPE_MAP_READ, &xfer);
+   if (!p) {
+      fprintf(stderr, "air_run: selftest: the buffer could not be read back\n");
+      return 1;
+   }
+   printf("air_run: selftest %s on %s, per thread (0xaaaaaaaa = not written):\n", selftest,
+          screen->get_name(screen));
+   for (unsigned t = 0; t < 16; t++) {
+      printf("  t%02u:", t);
+      for (unsigned i = 0; i < 8; i++)
+         printf(" %10u", p[t * 8 + i]);
+      printf("\n");
+   }
+   pipe->buffer_unmap(pipe, xfer);
+   pipe->destroy(pipe);
+   return 0;
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -1496,6 +1589,10 @@ main(int argc, char **argv)
          want_library = library_fill = true;
          argv++;
          argc--;
+      } else if (!strcmp(argv[1], "--selftest") && argc > 2) {
+         selftest = argv[2];
+         argv += 2;
+         argc -= 2;
       } else if (!strcmp(argv[1], "--block") && argc > 2) {
          unsigned x = 0, y = 0, z = 0;
 
@@ -1643,6 +1740,8 @@ main(int argc, char **argv)
       return 1;
    }
    printf("air_run: %s on %s (%s)\n", name, screen->get_name(screen), how);
+   if (selftest)
+      return run_selftest(screen);
 
    const void *options =
       screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
