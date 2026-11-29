@@ -544,6 +544,23 @@ widen_16bit_varyings(nir_shader *nir)
    return true;
 }
 
+/* 11-29: Metal's fragment [[position]] is at the pixel CENTRE (x + 0.5). Panfrost on v6+ reports
+ * integer pixel centres only (fs_coord_pixel_center_integer, no half_integer), so a client whose
+ * shader says !pixel_center_integer must add the half itself -- Mesa's GL state tracker does
+ * (nir_lower_wpos_center); this path did not, and a8mtl's render test came back half a pixel
+ * off on the Mali-G71 (R = x / 4 instead of (x + 0.5) / 4). */
+static bool
+air_frag_coord_add_half(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_frag_coord)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *half = nir_imm_vec4(b, 0.5f, 0.5f, 0.0f, 0.0f);
+   nir_def *pos = nir_fadd(b, &intr->def, nir_trim_vector(b, half, intr->def.num_components));
+   nir_def_rewrite_uses_after(&intr->def, pos, pos->parent_instr);
+   return true;
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -567,6 +584,10 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       }
    }
    NIR_PASS(_, nir, nir_lower_system_values);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.fs.pixel_center_integer &&
+       screen->caps.fs_coord_pixel_center_integer && !screen->caps.fs_coord_pixel_center_half_integer)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, air_frag_coord_add_half,
+               nir_metadata_control_flow, NULL);
    /* An options struct of all-false and not NULL, which are not the same thing here and
     * the difference is a trap. nir_lower_system_values *introduces*
     * load_base_workgroup_id when it lowers SYSTEM_VALUE_WORKGROUP_ID, and the only
