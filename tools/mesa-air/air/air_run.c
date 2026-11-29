@@ -1085,10 +1085,11 @@ air_sp_tex_own_sampler(nir_builder *b, nir_instr *instr, void *data)
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (nir_tex_instr_need_sampler(tex) == false || tex->texture_index == tex->sampler_index ||
-       tex->texture_index >= SP_MAX_SLOTS)
+   if (tex->texture_index == tex->sampler_index || tex->texture_index >= SP_MAX_SLOTS)
       return false;
-   if (sp_sampler_of_texture[tex->texture_index] < 0)
+   /* a read with no sampler (txf, txs, ...) still goes through TGSI's one index:
+    * scn_depth_minmax_tail read texture 1 as view 0 and summed zeros */
+   if (nir_tex_instr_need_sampler(tex) && sp_sampler_of_texture[tex->texture_index] < 0)
       sp_sampler_of_texture[tex->texture_index] = tex->sampler_index;
    tex->sampler_index = tex->texture_index;
    return true;
