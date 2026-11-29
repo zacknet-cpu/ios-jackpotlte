@@ -401,6 +401,39 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
+/* AIR_RUN_CHECK_UPLOAD=1: read a texture or image straight back after it was filled, before
+ * any GPU work, and print texels (0,0) and (1,1). Test 2 (BlitLumaKernel_Uint) came back all
+ * zeros on the Mali-G71 with a correct-looking shader and descriptors (11-29 trace, also with
+ * PAN_MESA_DEBUG=linear): this says whether the fill ever reached the buffer the GPU reads. */
+static void
+check_upload(struct pipe_context *pipe, struct pipe_resource *res, unsigned depth,
+             bool is_float, const char *what, unsigned i)
+{
+   const char *e = getenv("AIR_RUN_CHECK_UPLOAD");
+   if (!e || !*e || *e == '0')
+      return;
+   struct pipe_transfer *xfer;
+   void *pix = pipe->texture_map(pipe, res, 0, PIPE_MAP_READ,
+                                 &(struct pipe_box){ .width = TEX_SIZE, .height = TEX_SIZE,
+                                                     .depth = depth }, &xfer);
+   if (!pix) {
+      printf("air_run: upload check: %s %u could not be mapped\n", what, i);
+      return;
+   }
+   printf("air_run: upload check: %s %u right after the fill (stride %u), texels (0,0) and (1,1):",
+          what, i, (unsigned)xfer->stride);
+   for (unsigned t = 0; t < 2; t++)
+      for (unsigned c = 0; c < 4; c++) {
+         unsigned k = (t * (xfer->stride / (4 * sizeof(float))) + t) * 4 + c;
+         if (is_float)
+            printf(" %g", (double)((float *)pix)[k]);
+         else
+            printf(" %d", ((int32_t *)pix)[k]);
+      }
+   printf("\n");
+   pipe->texture_unmap(pipe, xfer);
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -467,6 +500,14 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
     */
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
+   /* What Mesa's state tracker does before it hands a shader to a driver, and the
+    * harness did not: the quad vertex shader is built with nir_builder, which never sets
+    * info.inputs_read, so panfrost emitted ZERO attribute descriptors ("Attribute count: 0",
+    * the attribute table at the sampler table's address in the 11-29 trace) for a shader that
+    * loads attribute 0, and the Mali-G71 sat on that load until the kernel gave up after a
+    * second (test 1, clearFragment01: "a job on slot 1 did not finish ... status=0x8").
+    * Gathered last, after every lowering above changed what the shader reads. */
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
 /* -- compute ---------------------------------------------------------------
@@ -1090,6 +1131,7 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
                             iisf[i] ? (const void *)texels : (const void *)itexels,
                             TEX_SIZE * 4 * sizeof(float),
                             TEX_SIZE * TEX_SIZE * 4 * sizeof(float));
+      check_upload(pipe, imgs[i], depth, iisf[i], "image", i);
       ivs[i] = (struct pipe_image_view){
          .resource = imgs[i],
          .format = ifmt[i],
@@ -1155,6 +1197,7 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
                             tisf[i] ? (const void *)texels : (const void *)itexels,
                             TEX_SIZE * 4 * sizeof(float),
                             TEX_SIZE * TEX_SIZE * 4 * sizeof(float));
+      check_upload(pipe, texes[i], depth, tisf[i], "texture", i);
       struct pipe_sampler_view vtempl = { 0 };
       u_sampler_view_default_template(&vtempl, texes[i], texes[i]->format);
       views[i] = pipe->create_sampler_view(pipe, texes[i], &vtempl);
