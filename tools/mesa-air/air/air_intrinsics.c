@@ -410,6 +410,26 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_fexp2(&c->b, a[0]);
    } else if (!strcmp(op, "fast_exp10") || !strcmp(op, "exp10")) {
       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], 3.321928094887362)); /* log2(10) */
+   } else if (!strcmp(op, "fast_asinh") || !strcmp(op, "asinh")) {
+      /* 11-29 (MPSCore): sign(x) * ln(|x| + sqrt(x^2 + 1)), on |x| so that a large
+       * negative x does not cancel; copysign through the sign bit keeps asinh(-0) = -0 */
+      nir_def *ax = nir_fabs(&c->b, a[0]);
+      nir_def *m = nir_fmul_imm(&c->b, nir_flog2(&c->b, nir_fadd(&c->b, ax,
+                     nir_fsqrt(&c->b, nir_ffma(&c->b, ax, ax, nir_imm_floatN_t(&c->b, 1.0, ax->bit_size))))),
+                     1.0 / M_LOG2E);
+      unsigned sb = a[0]->bit_size == 16 ? 0x8000u : 0x80000000u;
+      r = nir_ior(&c->b, m, nir_iand_imm(&c->b, a[0], sb));
+   } else if (!strcmp(op, "fast_acosh") || !strcmp(op, "acosh")) {
+      /* ln(x + sqrt(x^2 - 1)); NaN below 1 as the sqrt gives it */
+      nir_def *one = nir_imm_floatN_t(&c->b, 1.0, a[0]->bit_size);
+      r = nir_fmul_imm(&c->b, nir_flog2(&c->b, nir_fadd(&c->b, a[0],
+            nir_fsqrt(&c->b, nir_ffma(&c->b, a[0], a[0], nir_fneg(&c->b, one))))), 1.0 / M_LOG2E);
+   } else if (!strcmp(op, "fast_atanh") || !strcmp(op, "atanh")) {
+      /* 0.5 * ln((1 + x) / (1 - x)) */
+      nir_def *one = nir_imm_floatN_t(&c->b, 1.0, a[0]->bit_size);
+      r = nir_fmul_imm(&c->b, nir_flog2(&c->b, nir_fdiv(&c->b, nir_fadd(&c->b, one, a[0]),
+                                                        nir_fsub(&c->b, one, a[0]))),
+                       0.5 / M_LOG2E);
    } else if (!strcmp(op, "fast_log") || !strcmp(op, "log")) {
       r = nir_fmul_imm(&c->b, nir_flog2(&c->b, a[0]), 1.0 / M_LOG2E);
    } else if (!strcmp(op, "fast_log2") || !strcmp(op, "log2")) {

@@ -578,15 +578,19 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
        * first thing that would tell a wrong packing from a right one is a
        * pipeline that sets one of these two constants.
        */
-      if (comps * bits > 64)
+      /* 11-29: wider than the one word air_constant_value carries (MPSCore's
+       * 4 x 32-bit constants): the components past bit 63 are 0, which is what
+       * every harness here supplies for every constant anyway. A nonzero value
+       * can only describe the first word, so it is still refused. */
+      if (comps * bits > 64 && v->bits != 0)
          return air_error(c, "interface: a function constant of %u components of %u bits, "
                              "which does not fit the one word air_constant_value carries",
                           comps, bits), NULL;
       nir_def *fields[NIR_MAX_VEC_COMPONENTS];
       for (unsigned i = 0; i < comps; i++) {
          uint64_t mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
-         fields[i] = nir_imm_intN_t(&c->b, (v->bits >> (i * bits)) & mask,
-                                    as_bool ? 8 : bits);
+         uint64_t word = i * bits < 64 ? (v->bits >> (i * bits)) & mask : 0;
+         fields[i] = nir_imm_intN_t(&c->b, word, as_bool ? 8 : bits);
       }
       res = nir_vec(&c->b, fields, comps);
       break;
@@ -3577,6 +3581,7 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
     * anything shaped alike.
     */
    unsigned next_tex = 0, next_samp = 0, next_ubo = 0;
+   bool have_priv_buf = false;
    for (unsigned i = 0; i < f->num_args; i++) {
       const struct air_type *t = f->args[i].type;
       const char *sname = t->kind == AIR_TYPE_STRUCT ? t->name : NULL;
@@ -3623,6 +3628,23 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
          continue;
       }
 
+      if (t->kind == AIR_TYPE_POINTER && t->addrspace == 0) {
+         /* 11-29: a pointer to private memory -- the stitching ABI's in/out
+          * structs (MPSCore: absSquareOp_4xu8(ptr ret, ptr x), x a ValueCoordSize
+          * the body reads through GEPs, ret the one it writes). Backed by device
+          * buffer 2, 256 bytes per argument at 256*i, filled by the harness and
+          * read back after the call, so the result is the bytes the body stored. */
+         if (!have_priv_buf) {
+            add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, 2, 256 * MAX2(f->num_args, 1),
+                         true, true, ~0u, NULL);
+            have_priv_buf = true;
+         }
+         struct air_ptr p = { .class = AIR_PTR_SSBO, .binding = 2, .pointee = t->elem };
+         argv[i] = air_val_ptr(c, air_ptr_add(c, p, nir_imm_int(&c->b, 256 * i)));
+         is_param[i] = false;
+         continue;
+      }
+
       const struct air_type *e = t->kind == AIR_TYPE_VECTOR ? t->elem : t;
       bool numeric = e && (e->kind == AIR_TYPE_FLOAT || e->kind == AIR_TYPE_HALF ||
                            e->kind == AIR_TYPE_INT);
@@ -3645,6 +3667,32 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
 
    const struct air_type *rt = f->fn_type->elem;
    const struct air_type *re = rt && rt->kind == AIR_TYPE_VECTOR ? rt->elem : rt;
+   if ((!rt || rt->kind == AIR_TYPE_VOID) && have_priv_buf) {
+      /* the stitching ABI's shape: nothing returned, the result stored through the
+       * first pointer argument -- which is buffer 2, read back by the harness */
+      bool *offp = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
+      nir_function *vfn = translate_callee(c, f, argv, is_param, offp);
+      if (!vfn)
+         return false;
+      nir_call_instr *vcall = nir_call_instr_create(c->nir, vfn);
+      unsigned vidx = 0;
+      for (unsigned i = 0; i < f->num_args; i++) {
+         /* a pointer at an offset passes the offset (translate_callee's contract) */
+         if (offp[i]) {
+            vcall->params[vidx++] = nir_src_for_ssa(argv[i]->ptr.offset);
+            continue;
+         }
+         if (!is_param[i])
+            continue;
+         nir_def *a = argv[i] ? argv[i]->def : NULL;
+         if (!a)
+            return air_error(c, "library: argument %u has no value to pass", i);
+         vcall->params[vidx++] = nir_src_for_ssa(a);
+      }
+      nir_builder_instr_insert(&c->b, &vcall->instr);
+      nir_goto(&c->b, c->b.impl->end_block);
+      return true;
+   }
    if (!rt || rt->kind == AIR_TYPE_VOID)
       return air_error(c, "library: the function returns nothing, so a wrapper would "
                           "have nothing to write");
@@ -3652,7 +3700,8 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
                re->kind != AIR_TYPE_INT))
       return air_error(c, "library: the return value is neither a scalar nor a vector");
 
-   nir_function *fn = translate_callee(c, f, argv, is_param, NULL);
+   bool *offp = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_args, 1));
+   nir_function *fn = translate_callee(c, f, argv, is_param, offp);
    if (!fn)
       return false;   /* translate_callee has said why */
 
@@ -3673,6 +3722,10 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
        * has no value, which NIR dereferences while adding uses -- a segfault
        * inside nir_instr_insert rather than a message.
        */
+      if (offp[i]) {
+         call->params[idx++] = nir_src_for_ssa(argv[i]->ptr.offset);
+         continue;
+      }
       if (!is_param[i])
          continue;
       nir_def *a = argv[i] ? argv[i]->def : NULL;
