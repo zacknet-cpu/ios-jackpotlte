@@ -1,0 +1,39 @@
+panfrost/bifrost (Redwood): more diagnostic switches, AIR_BI_NO_CLPER and AIR_BI_NO_WMASK (off by default).
+
+compute_apl_fast still raises INSTR_INVALID_ENC with 0112's switches; these remove the lane shuffle or the ballot
+(wrong results) to see which instruction the Mali-G71 cannot execute.
+
+diff -ru a/src/panfrost/compiler/bifrost_compile.c b/src/panfrost/compiler/bifrost_compile.c
+--- a/src/panfrost/compiler/bifrost_compile.c	2026-11-29 09:27:12.804535911 -0500
++++ b/src/panfrost/compiler/bifrost_compile.c	2026-11-29 09:27:12.869785039 -0500
+@@ -1730,6 +1730,9 @@
+ static bi_index
+ bi_clper_old_lane(bi_builder *b, bi_index s0, bi_index lane32)
+ {
++   /* AIR_BI_NO_CLPER=1 (diagnostic, wrong results): no CLPER at all, the lane's own value */
++   if (bi_redwood_knob("AIR_BI_NO_CLPER"))
++      return bi_mov_i32(b, s0);
+    if (!bi_redwood_knob("AIR_BI_CLPER_LANE_MASK"))
+       return bi_clper_old_i32(b, s0, bi_byte(lane32, 0));
+    bi_index masked = bi_lshift_and_i32(b, lane32, bi_imm_u32(3), bi_imm_u8(0));
+@@ -1750,6 +1753,8 @@
+          assert(lop == BI_LANE_OP_NONE);
+       }
+ 
++      if (bi_redwood_knob("AIR_BI_NO_CLPER"))
++         return bi_mov_i32(b, s0);
+       return bi_clper_old_i32(b, s0, s1);
+    } else {
+       return bi_clper_i32(b, s0, s1, BI_INACTIVE_RESULT_ZERO, lop,
+@@ -2066,6 +2071,11 @@
+    case nir_intrinsic_ballot_relaxed: {
+       enum bi_subgroup subgroup =
+          bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
++      /* AIR_BI_NO_WMASK=1 (diagnostic, wrong results): a ballot of lane 0 alone */
++      if (bi_redwood_knob("AIR_BI_NO_WMASK")) {
++         bi_mov_i32_to(b, dst, bi_imm_u32(1));
++         break;
++      }
+       bi_wmask_to(b, dst, bi_src_index(&instr->src[0]), subgroup, 0);
+       break;
+    }
