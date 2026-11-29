@@ -196,6 +196,29 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       return true;
    }
 
+   /* air.[fast_]sincos.<type>(x, ptr cos_out): sin(x) is the result and cos(x) is
+    * stored through the pointer (Metal's sincos(x, thread T &cosval)). 11-29: 14 of
+    * SceneKit's functions and ARKitCore's compute_latlong_from_cubemap stopped at
+    * "a pointer where a number belongs" on its second argument. */
+   if ((!strcmp(op, "sincos") || !strcmp(op, "fast_sincos")) && argc == 2) {
+      nir_def *x = air_get_ssa(c, in->operands[1]);
+      struct air_val *pv = air_get(c, in->operands[2]);
+      if (!x || !pv)
+         return false;
+      if (pv->kind != AIR_VAL_PTR)
+         return air_error(c, "intrinsic: air.%s whose cosine goes to something that is "
+                             "not a pointer", op);
+      bool was_exact_sc = c->b.exact;
+      c->b.exact = false;
+      nir_def *sn = nir_fsin(&c->b, x), *cs = nir_fcos(&c->b, x);
+      c->b.exact = was_exact_sc;
+      if (!air_store_ptr(c, pv->ptr, cs, 0))
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, sn));
+      *handled = true;
+      return true;
+   }
+
    nir_def *a[4] = { 0 };
    for (unsigned i = 0; i < argc && i < 4; i++)
       if (!(a[i] = air_get_ssa(c, in->operands[1 + i])))

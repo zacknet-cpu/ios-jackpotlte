@@ -690,6 +690,495 @@ air_frag_coord_add_half(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* -- 8- and 16-bit values on softpipe (11-29) --------------------------------
+ *
+ * nir_to_tgsi has no 8- or 16-bit anything: "Unknown NIR opcode: f2f16" / "u2u16"
+ * stopped the softpipe reference for 156 of SceneKit's 267 functions, so they came
+ * back GPU-ONLY with nothing to compare against. On a screen without them (softpipe
+ * here), every 8/16-bit value becomes a 32-bit one holding the SAME BITS in its low
+ * 8/16 bits -- one representation whatever the value means, so constants, phis,
+ * moves and memory need no type. Each consumer turns the bits into what it reads:
+ * a half through UP2H (unpack_half_2x16), a signed int sign-extended, an unsigned
+ * one masked; each 16-bit float result is rounded back through PK2H
+ * (pack_half_2x16, round to nearest even, as the Mali-G71 rounds), so the reference
+ * computes in half precision one operation at a time and not in float.
+ * Memory: a narrow load reads its 32-bit word and shifts; a narrow store is two
+ * atomics on the word (and-not, or), because the threads next to it own the other
+ * half of the same word. Not covered (they still fail, as before): 8/16-bit
+ * subgroup and atomic operations, and a half reinterpreted as a ushort through a
+ * plain move (bits stay bits, so that one is right by construction anyway).
+ */
+static unsigned
+w_small(struct hash_table *t, nir_def *d)
+{
+   struct hash_entry *e = _mesa_hash_table_search(t, d);
+   return e ? (unsigned)(uintptr_t)e->data : 0;
+}
+
+static void
+w_mark(struct hash_table *t, nir_def *d, unsigned bits)
+{
+   _mesa_hash_table_insert(t, d, (void *)(uintptr_t)bits);
+}
+
+/* raw bits (low `bits` of a 32-bit value) -> a 32-bit value of base type t */
+static nir_def *
+w_unpack(nir_builder *b, nir_def *v, nir_alu_type t, unsigned bits)
+{
+   switch (nir_alu_type_get_base_type(t)) {
+   case nir_type_float: {
+      nir_def *c[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < v->num_components; i++)
+         c[i] = nir_channel(b, nir_unpack_half_2x16(b, nir_channel(b, v, i)), 0);
+      return nir_vec(b, c, v->num_components);
+   }
+   case nir_type_int:
+      return nir_ishr_imm(b, nir_ishl_imm(b, v, 32 - bits), 32 - bits);
+   case nir_type_bool:
+      return v;
+   default:
+      return nir_iand_imm(b, v, (1u << bits) - 1);
+   }
+}
+
+/* a 32-bit result of base type t -> raw bits */
+static nir_def *
+w_pack(nir_builder *b, nir_def *v, nir_alu_type t)
+{
+   if (nir_alu_type_get_base_type(t) != nir_type_float)
+      return v;
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < v->num_components; i++)
+      c[i] = nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, v, i), nir_imm_float(b, 0.0f)));
+   return nir_vec(b, c, v->num_components);
+}
+
+static bool
+w_alu(nir_builder *b, nir_alu_instr *alu, struct hash_table *t)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   unsigned dbits = alu->def.bit_size;
+   bool dsmall = dbits == 8 || dbits == 16;
+   bool any = dsmall;
+   for (unsigned i = 0; i < info->num_inputs; i++)
+      any |= w_small(t, alu->src[i].src.ssa) != 0;
+   if (!any)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *s[NIR_ALU_MAX_INPUTS];
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      unsigned sb = w_small(t, alu->src[i].src.ssa);
+      s[i] = nir_ssa_for_alu_src(b, alu, i);
+      if (sb)
+         s[i] = w_unpack(b, s[i], info->input_types[i], sb);
+   }
+
+   nir_def *v;
+   switch (alu->op) {
+   case nir_op_pack_32_2x16_split:
+      v = nir_ior(b, s[0], nir_ishl_imm(b, s[1], 16));
+      break;
+   case nir_op_pack_32_2x16:
+      v = nir_ior(b, nir_channel(b, s[0], 0), nir_ishl_imm(b, nir_channel(b, s[0], 1), 16));
+      break;
+   case nir_op_unpack_32_2x16_split_x:
+      v = s[0];
+      break;
+   case nir_op_unpack_32_2x16_split_y:
+      v = nir_ushr_imm(b, s[0], 16);
+      break;
+   case nir_op_unpack_32_2x16:
+      v = nir_vec2(b, s[0], nir_ushr_imm(b, s[0], 16));
+      break;
+   case nir_op_pack_32_4x8_split:
+      v = nir_ior(b, nir_ior(b, s[0], nir_ishl_imm(b, s[1], 8)),
+                  nir_ior(b, nir_ishl_imm(b, s[2], 16), nir_ishl_imm(b, s[3], 24)));
+      break;
+   case nir_op_pack_32_4x8:
+      v = nir_ior(b, nir_ior(b, nir_channel(b, s[0], 0), nir_ishl_imm(b, nir_channel(b, s[0], 1), 8)),
+                  nir_ior(b, nir_ishl_imm(b, nir_channel(b, s[0], 2), 16),
+                          nir_ishl_imm(b, nir_channel(b, s[0], 3), 24)));
+      break;
+   case nir_op_unpack_32_4x8:
+      v = nir_vec4(b, s[0], nir_ushr_imm(b, s[0], 8), nir_ushr_imm(b, s[0], 16),
+                   nir_ushr_imm(b, s[0], 24));
+      break;
+   default:
+      if (info->is_conversion) {
+         nir_alu_type ti = nir_alu_type_get_base_type(info->input_types[0]);
+         nir_alu_type to = nir_alu_type_get_base_type(info->output_type);
+         v = nir_type_convert(b, s[0], ti | s[0]->bit_size, to | (dsmall ? 32 : dbits),
+                              nir_rounding_mode_undef);
+         if (dsmall)
+            v = w_pack(b, v, to);
+      } else {
+         v = nir_build_alu_src_arr(b, alu->op, s);
+         nir_alu_instr *n = nir_instr_as_alu(v->parent_instr);
+         n->exact = alu->exact;
+         n->fp_fast_math = alu->fp_fast_math;
+         if (dsmall)
+            v = w_pack(b, v, info->output_type);
+      }
+      break;
+   }
+   if (dsmall)
+      w_mark(t, v, dbits);
+   nir_def_rewrite_uses(&alu->def, v);
+   nir_instr_remove(&alu->instr);
+   return true;
+}
+
+/* offset of a narrow memory access, its 32-bit word and the shift into it */
+static nir_def *
+w_word(nir_builder *b, nir_def *off, unsigned byte, nir_def **shift)
+{
+   nir_def *o = nir_iadd_imm(b, off, byte);
+   *shift = nir_ishl_imm(b, nir_iand_imm(b, o, 3), 3);
+   return nir_iand_imm(b, o, ~3);
+}
+
+static bool
+w_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, struct hash_table *t)
+{
+   const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
+   bool dsmall = info->has_dest && (intr->def.bit_size == 8 || intr->def.bit_size == 16);
+   unsigned dbits = info->has_dest ? intr->def.bit_size : 0;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_load_scratch:
+   case nir_intrinsic_load_constant: {
+      if (!dsmall)
+         return false;
+      bool buf = intr->intrinsic == nir_intrinsic_load_ssbo || intr->intrinsic == nir_intrinsic_load_ubo;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *off = intr->src[buf ? 1 : 0].ssa;
+      if (nir_intrinsic_has_base(intr) && nir_intrinsic_base(intr))
+         off = nir_iadd_imm(b, off, nir_intrinsic_base(intr));
+      nir_def *c[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < intr->def.num_components; i++) {
+         nir_def *sh, *w = w_word(b, off, i * dbits / 8, &sh), *x;
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_ssbo:
+            x = nir_load_ssbo(b, 1, 32, intr->src[0].ssa, w, .align_mul = 4,
+                              .access = nir_intrinsic_access(intr));
+            break;
+         case nir_intrinsic_load_ubo:
+            x = nir_load_ubo(b, 1, 32, intr->src[0].ssa, w, .align_mul = 4, .range_base = 0,
+                             .range = ~0);
+            break;
+         case nir_intrinsic_load_shared:
+            x = nir_load_shared(b, 1, 32, w, .base = 0, .align_mul = 4);
+            break;
+         case nir_intrinsic_load_scratch:
+            x = nir_load_scratch(b, 1, 32, w, .align_mul = 4);
+            break;
+         default:
+            x = nir_load_constant(b, 1, 32, w, .base = 0, .range = b->shader->constant_data_size,
+                                  .align_mul = 4);
+            break;
+         }
+         c[i] = nir_ushr(b, x, sh);
+      }
+      nir_def *v = nir_vec(b, c, intr->def.num_components);
+      w_mark(t, v, dbits);
+      nir_def_rewrite_uses(&intr->def, v);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_scratch: {
+      unsigned sb = w_small(t, intr->src[0].ssa);
+      if (!sb)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      bool ssbo = intr->intrinsic == nir_intrinsic_store_ssbo;
+      nir_def *data = intr->src[0].ssa;
+      nir_def *off = intr->src[ssbo ? 2 : 1].ssa;
+      if (nir_intrinsic_has_base(intr) && nir_intrinsic_base(intr))
+         off = nir_iadd_imm(b, off, nir_intrinsic_base(intr));
+      unsigned wrmask = nir_intrinsic_write_mask(intr);
+      for (unsigned i = 0; i < data->num_components; i++) {
+         if (!(wrmask & (1u << i)))
+            continue;
+         nir_def *sh, *w = w_word(b, off, i * sb / 8, &sh);
+         nir_def *mask = nir_ishl(b, nir_imm_int(b, (1u << sb) - 1), sh);
+         nir_def *val = nir_ishl(b, nir_iand_imm(b, nir_channel(b, data, i), (1u << sb) - 1), sh);
+         if (ssbo) {
+            nir_ssbo_atomic(b, 32, intr->src[1].ssa, w, nir_inot(b, mask),
+                            .atomic_op = nir_atomic_op_iand);
+            nir_ssbo_atomic(b, 32, intr->src[1].ssa, w, val, .atomic_op = nir_atomic_op_ior);
+         } else if (intr->intrinsic == nir_intrinsic_store_shared) {
+            nir_shared_atomic(b, 32, w, nir_inot(b, mask), .atomic_op = nir_atomic_op_iand, .base = 0);
+            nir_shared_atomic(b, 32, w, val, .atomic_op = nir_atomic_op_ior, .base = 0);
+         } else {
+            nir_def *old = nir_load_scratch(b, 1, 32, w, .align_mul = 4);
+            nir_store_scratch(b, nir_ior(b, nir_iand(b, old, nir_inot(b, mask)), val), w,
+                              .align_mul = 4, .write_mask = 1);
+         }
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   default:
+      break;
+   }
+
+   bool progress = false;
+   /* a typed data source (store_output, image stores): turn the bits into the type */
+   if (nir_intrinsic_has_src_type(intr)) {
+      int d = intr->intrinsic == nir_intrinsic_store_output ? 0 :
+              (info->num_srcs > 3 ? 3 : -1);
+      unsigned sb = d >= 0 ? w_small(t, intr->src[d].ssa) : 0;
+      if (sb) {
+         b->cursor = nir_before_instr(&intr->instr);
+         nir_alu_type st = nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+         nir_src_rewrite(&intr->src[d], w_unpack(b, intr->src[d].ssa, st, sb));
+         nir_intrinsic_set_src_type(intr, st | 32);
+         progress = true;
+      }
+   }
+   /* a typed result (inputs, image loads): read 32 bits of the type, keep the bits */
+   if (dsmall && nir_intrinsic_has_dest_type(intr)) {
+      nir_alu_type dt = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+      intr->def.bit_size = 32;
+      nir_intrinsic_set_dest_type(intr, dt | 32);
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *v = w_pack(b, &intr->def, dt);
+      if (v != &intr->def) {
+         nir_def_rewrite_uses_after(&intr->def, v, v->parent_instr);
+         w_mark(t, v, dbits);
+      } else {
+         w_mark(t, &intr->def, dbits);
+      }
+      progress = true;
+   }
+   return progress;
+}
+
+static bool
+w_tex(nir_builder *b, nir_tex_instr *tex, struct hash_table *t)
+{
+   bool progress = false;
+   b->cursor = nir_before_instr(&tex->instr);
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      unsigned sb = w_small(t, tex->src[i].src.ssa);
+      if (!sb)
+         continue;
+      nir_src_rewrite(&tex->src[i].src,
+                      w_unpack(b, tex->src[i].src.ssa, nir_tex_instr_src_type(tex, i), sb));
+      progress = true;
+   }
+   unsigned dbits = tex->def.bit_size;
+   if (dbits == 8 || dbits == 16) {
+      nir_alu_type dt = nir_alu_type_get_base_type(tex->dest_type);
+      tex->def.bit_size = 32;
+      tex->dest_type = dt | 32;
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *v = w_pack(b, &tex->def, dt);
+      if (v != &tex->def) {
+         nir_def_rewrite_uses_after(&tex->def, v, v->parent_instr);
+         w_mark(t, v, dbits);
+      } else {
+         w_mark(t, &tex->def, dbits);
+      }
+      progress = true;
+   }
+   return progress;
+}
+
+static bool
+air_widen_small(nir_shader *nir)
+{
+   bool progress = false;
+   struct hash_table *t = _mesa_pointer_hash_table_create(NULL);
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            switch (instr->type) {
+            case nir_instr_type_load_const: {
+               nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+               unsigned bits = lc->def.bit_size;
+               if (bits != 8 && bits != 16)
+                  break;
+               b.cursor = nir_before_instr(instr);
+               nir_const_value c[NIR_MAX_VEC_COMPONENTS];
+               for (unsigned i = 0; i < lc->def.num_components; i++)
+                  c[i] = nir_const_value_for_uint(nir_const_value_as_uint(lc->value[i], bits), 32);
+               nir_def *v = nir_build_imm(&b, lc->def.num_components, 32, c);
+               w_mark(t, v, bits);
+               nir_def_rewrite_uses(&lc->def, v);
+               nir_instr_remove(instr);
+               progress = true;
+               break;
+            }
+            case nir_instr_type_undef: {
+               nir_undef_instr *u = nir_instr_as_undef(instr);
+               if (u->def.bit_size == 8 || u->def.bit_size == 16) {
+                  w_mark(t, &u->def, u->def.bit_size);
+                  u->def.bit_size = 32;
+                  progress = true;
+               }
+               break;
+            }
+            case nir_instr_type_phi: {
+               nir_phi_instr *phi = nir_instr_as_phi(instr);
+               if (phi->def.bit_size == 8 || phi->def.bit_size == 16) {
+                  w_mark(t, &phi->def, phi->def.bit_size);
+                  phi->def.bit_size = 32;
+                  progress = true;
+               }
+               break;
+            }
+            case nir_instr_type_alu:
+               progress |= w_alu(&b, nir_instr_as_alu(instr), t);
+               break;
+            case nir_instr_type_intrinsic:
+               progress |= w_intrinsic(&b, nir_instr_as_intrinsic(instr), t);
+               break;
+            case nir_instr_type_tex:
+               progress |= w_tex(&b, nir_instr_as_tex(instr), t);
+               break;
+            default:
+               break;
+            }
+         }
+      }
+      nir_metadata_preserve(impl, nir_metadata_control_flow);
+   }
+   _mesa_hash_table_destroy(t, NULL);
+   return progress;
+}
+
+/* Metal pairs any texture with any sampler; TGSI has one index for both, and
+ * nir_to_tgsi takes the SAMPLER's (ureg_DECL_sampler(sampler_index)), so softpipe
+ * sampled view 0 -- unbound, zeros -- where cube_blur_h3 samples texture 1 with
+ * its sampler 0. On softpipe the tex instruction takes the texture's index, and
+ * the slot of that index is given the sampler state the shader named
+ * (sp_sampler_of_texture, read where the sampler states are made). A texture
+ * sampled through two different samplers keeps the first one. (11-29) */
+#define SP_MAX_SLOTS 32
+static int sp_sampler_of_texture[SP_MAX_SLOTS];
+
+static void
+sp_reset_sampler_map(void)
+{
+   for (unsigned i = 0; i < SP_MAX_SLOTS; i++)
+      sp_sampler_of_texture[i] = -1;
+}
+
+static unsigned
+sp_sampler_slot(unsigned texture_slot)
+{
+   return texture_slot < SP_MAX_SLOTS && sp_sampler_of_texture[texture_slot] >= 0
+             ? (unsigned)sp_sampler_of_texture[texture_slot] : texture_slot;
+}
+
+static bool
+air_sp_tex_own_sampler(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (nir_tex_instr_need_sampler(tex) == false || tex->texture_index == tex->sampler_index ||
+       tex->texture_index >= SP_MAX_SLOTS)
+      return false;
+   if (sp_sampler_of_texture[tex->texture_index] < 0)
+      sp_sampler_of_texture[tex->texture_index] = tex->sampler_index;
+   tex->sampler_index = tex->texture_index;
+   return true;
+}
+
+/* Scratch (a function's local arrays, laid out by the frontend) is a backend
+ * feature nir_to_tgsi does not have ("Unknown intrinsic: load_scratch", ~40 of
+ * SceneKit's functions). TGSI does have indexed temporaries, so on softpipe the
+ * scratch becomes one local array of 32-bit words and each access a deref of word
+ * offset/4 -- after air_widen_small, which has already made every narrow access a
+ * whole-word one. uclz rides along: no TGSI opcode either. (11-29) */
+static bool
+air_sp_scratch_to_array(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_variable *arr = NULL;
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_uclz &&
+                nir_instr_as_alu(instr)->def.bit_size == 32) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               b.cursor = nir_before_instr(instr);
+               nir_def *x = nir_ssa_for_alu_src(&b, alu, 0);
+               nir_def *v = nir_bcsel(&b, nir_ieq_imm(&b, x, 0), nir_imm_int(&b, 32),
+                                      nir_isub(&b, nir_imm_int(&b, 31), nir_ufind_msb(&b, x)));
+               nir_def_replace(&alu->def, v);
+               progress = true;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            bool load = intr->intrinsic == nir_intrinsic_load_scratch;
+            if (!load && intr->intrinsic != nir_intrinsic_store_scratch)
+               continue;
+            nir_def *data = load ? &intr->def : intr->src[0].ssa;
+            if (data->bit_size != 32)
+               continue;
+            if (!arr) {
+               unsigned words = MAX2(DIV_ROUND_UP(nir->scratch_size, 4), 1);
+               arr = nir_local_variable_create(impl, glsl_array_type(glsl_uint_type(), words, 4),
+                                               "air_scratch");
+            }
+            b.cursor = nir_before_instr(instr);
+            nir_def *off = intr->src[load ? 0 : 1].ssa;
+            nir_deref_instr *root = nir_build_deref_var(&b, arr);
+            if (load) {
+               nir_def *c[NIR_MAX_VEC_COMPONENTS];
+               for (unsigned i = 0; i < data->num_components; i++)
+                  c[i] = nir_load_deref(&b, nir_build_deref_array(&b, root,
+                                        nir_ushr_imm(&b, nir_iadd_imm(&b, off, 4 * i), 2)));
+               nir_def_replace(&intr->def, nir_vec(&b, c, data->num_components));
+            } else {
+               unsigned wrmask = nir_intrinsic_write_mask(intr);
+               for (unsigned i = 0; i < data->num_components; i++)
+                  if (wrmask & (1u << i))
+                     nir_store_deref(&b, nir_build_deref_array(&b, root,
+                                     nir_ushr_imm(&b, nir_iadd_imm(&b, off, 4 * i), 2)),
+                                     nir_channel(&b, data, i), 1);
+               nir_instr_remove(instr);
+            }
+            progress = true;
+         }
+      }
+      nir_metadata_preserve(impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+/* Metal has no implicit LOD in a kernel: sample() there reads level 0. A compute
+ * shader's `tex` asks softpipe for derivatives it does not have (no quads in a
+ * dispatch), and the sample came back 0 -- cube_blur_h3 wrote 0 where the Mali-G71
+ * wrote texture 1's texels. txl with lod 0 says what Metal means. (11-29, softpipe
+ * only: the GPU path already reads level 0, and the textures here have one level.) */
+static bool
+air_compute_tex_lod0(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_tex)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   tex->op = nir_texop_txl;
+   nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
+   return true;
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -767,6 +1256,15 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
     * loads attribute 0, and the Mali-G71 sat on that load until the kernel gave up after a
     * second (test 1, clearFragment01: "a job on slot 1 did not finish ... status=0x8").
     * Gathered last, after every lowering above changed what the shader reads. */
+   /* After nir_lower_io, so inputs and outputs are typed intrinsics by now. */
+   if (!strcmp(screen->get_name(screen), "softpipe")) {
+      if (nir->info.stage == MESA_SHADER_COMPUTE)
+         NIR_PASS(_, nir, nir_shader_instructions_pass, air_compute_tex_lod0, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_shader_instructions_pass, air_sp_tex_own_sampler,
+               nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, air_widen_small);
+      NIR_PASS(_, nir, air_sp_scratch_to_array);
+   }
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
@@ -1493,7 +1991,7 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
          return 1;
       for (unsigned i = 0; i < num_tex && i < MAX_IMG; i++) {
          const struct air_sampler_state *own = NULL;
-         struct pipe_sampler_state st = sampler_for_slot(info, i, true,
+         struct pipe_sampler_state st = sampler_for_slot(info, sp_sampler_slot(i), true,
                                                          compare_slot[i], &own);
          csamplers[i] = pipe->create_sampler_state(pipe, &st);
          csampler = csamplers[i];
@@ -1673,6 +2171,7 @@ say_faults(void)
 int
 main(int argc, char **argv)
 {
+   sp_reset_sampler_map();
    /* --disasm: ask ir3 to print the Adreno instructions it generates. The
     * screen's name proves fd_screen_create won; it does not prove that the
     * shader itself went through ir3 rather than some later software path, and
@@ -2346,10 +2845,15 @@ main(int argc, char **argv)
                  name);
          return 1;
       }
+      /* 11-29: a cube (not a cube array) too -- 13 of SceneKit's fragment shaders
+       * sample one (background_cube_frag, the radiance/irradiance converters). Six
+       * faces of TEX_SIZE x TEX_SIZE, face f filled as slice z = f, as the compute
+       * path does. */
+      bool cube = dim == GLSL_SAMPLER_DIM_CUBE && !is_array;
       if (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D &&
-          dim != GLSL_SAMPLER_DIM_3D) {
+          dim != GLSL_SAMPLER_DIM_3D && !cube) {
          fprintf(stderr, "air_run: %s samples a texture of a kind this harness does not "
-                         "bind (dim %u)\n", name, dim);
+                         "bind (dim %u%s)\n", name, dim, is_array ? ", array" : "");
          return 1;
       }
 
@@ -2372,23 +2876,25 @@ main(int argc, char **argv)
                                              : PIPE_TEXTURE_2D_ARRAY;
       else if (dim == GLSL_SAMPLER_DIM_1D)
          target = PIPE_TEXTURE_1D;
+      else if (cube)
+         target = PIPE_TEXTURE_CUBE;
       unsigned height = dim == GLSL_SAMPLER_DIM_1D ? 1 : TEX_SIZE;
-      unsigned slices = (target == PIPE_TEXTURE_3D || is_array) ? TEX_SIZE : 1;
+      unsigned slices = cube ? 6 : (target == PIPE_TEXTURE_3D || is_array) ? TEX_SIZE : 1;
       unsigned tex_z = slices > 1 ? TEX_Y : 0;
 
       struct pipe_resource ttempl = {
          .target = target,
          .format = tex_format,
          .width0 = TEX_SIZE, .height0 = height,
-         .depth0 = is_array ? 1 : slices,
-         .array_size = is_array ? slices : 1,
+         .depth0 = (is_array || cube) ? 1 : slices,
+         .array_size = (is_array || cube) ? slices : 1,
          .bind = PIPE_BIND_SAMPLER_VIEW,
       };
       struct pipe_box box = { .width = TEX_SIZE, .height = height, .depth = slices };
       struct pipe_resource *texes[PIPE_MAX_SAMPLERS] = { 0 };
       for (unsigned slot = 0; slot < num_tex && slot < PIPE_MAX_SAMPLERS; slot++) {
-         float texels[TEX_SIZE * TEX_SIZE * TEX_SIZE * 4];
-         int32_t itexels[TEX_SIZE * TEX_SIZE * TEX_SIZE * 4];
+         float texels[TEX_SIZE * TEX_SIZE * MAX2(TEX_SIZE, 6) * 4];
+         int32_t itexels[TEX_SIZE * TEX_SIZE * MAX2(TEX_SIZE, 6) * 4];
          texes[slot] = screen->resource_create(screen, &ttempl);
          if (shadow) {
             /* one float per texel, not four, and a depth row is a quarter as wide */
@@ -2431,7 +2937,7 @@ main(int argc, char **argv)
          u_sampler_view_default_template(&vtempl, texes[i], texes[i]->format);
          views[i] = pipe->create_sampler_view(pipe, texes[i], &vtempl);
          const struct air_sampler_state *own = NULL;
-         struct pipe_sampler_state sst = sampler_for_slot(&info, i, false,
+         struct pipe_sampler_state sst = sampler_for_slot(&info, sp_sampler_slot(i), false,
                                                           compare_slot[i], &own);
          samplers[i] = pipe->create_sampler_state(pipe, &sst);
          if (own)
