@@ -2635,7 +2635,23 @@ translate_cmp(struct air_ctx *c, const struct air_inst *in)
 
 /* an aggregate value's field, by the index path of extract/insertvalue */
 static struct air_val **
+agg_slot_typed(struct air_ctx *c, struct air_val *agg, const struct air_type *t,
+               const uint32_t *idx, unsigned n, bool create);
+
+static struct air_val **
 agg_slot(struct air_ctx *c, struct air_val *agg, const uint32_t *idx, unsigned n)
+{
+   return agg_slot_typed(c, agg, NULL, idx, n, false);
+}
+
+/* 11-29: with the aggregate's type and create set (insertvalue), a field of an undef
+ * aggregate that the path goes THROUGH is made, as an undef aggregate of its own
+ * member count: `insertvalue %struct.TextureWriter undef, ptr %0, 0, 0` (every
+ * MPSImage kernel, SceneKit's standard_frag) stopped at "an aggregate index out of
+ * its value" because undef's fields stay empty until something is put there. */
+static struct air_val **
+agg_slot_typed(struct air_ctx *c, struct air_val *agg, const struct air_type *t,
+               const uint32_t *idx, unsigned n, bool create)
 {
    /* extractvalue and insertvalue always carry at least one index. Without this
     * the loop below never runs and the function returns the address of its own
@@ -2648,6 +2664,13 @@ agg_slot(struct air_ctx *c, struct air_val *agg, const uint32_t *idx, unsigned n
    }
    struct air_val **slot = &agg;
    for (unsigned i = 0; i < n; i++) {
+      if (!*slot && create && t && (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY))
+         *slot = air_val_agg(c, t->kind == AIR_TYPE_STRUCT ? t->num_members : t->count);
+      if (t && (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY))
+         t = t->kind == AIR_TYPE_STRUCT ? (idx[i] < t->num_members ? t->members[idx[i]] : NULL)
+                                        : t->elem;
+      else
+         t = NULL;
       if (!*slot || (*slot)->kind != AIR_VAL_AGG || idx[i] >= (*slot)->num_elems) {
          air_error(c, "instruction: an aggregate index out of its value");
          return NULL;
@@ -2901,7 +2924,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (!agg || !val)
          return false;
       struct air_val *copy = clone_val(c, agg);
-      struct air_val **slot = agg_slot(c, copy, in->indices, in->num_indices);
+      struct air_val **slot = agg_slot_typed(c, copy, in->operands[0]->type, in->indices,
+                                             in->num_indices, true);
       if (!slot)
          return false;
       *slot = val;
