@@ -341,6 +341,9 @@ struct air_sampler_state air_decode_sampler_state(uint64_t word);
 struct air_constant_value {
    unsigned index;     /* the function constant's index */
    uint64_t bits;      /* its value, as the bits of its type */
+   /* 11-29: bits 64..255 of a constant wider than one word (MPSCore's 4 x 32-bit
+    * ones), little-endian words after `bits`; 0 when nobody set them */
+   uint64_t more[3];
    const char *name;   /* its name in the module (air.function_constants), or NULL */
    /* The pipeline gave no value for it: air.is_function_constant_defined answers false, and
     * a load still reads `bits` (0), because what Metal leaves in an undefined constant is

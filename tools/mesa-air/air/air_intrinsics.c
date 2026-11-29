@@ -1754,6 +1754,15 @@ static bool
 texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
 {
    struct air_tex_name t;
+   /* 11-29: air.get_null_texture_* / get_null_sampler: the null handle MPS puts in the
+    * _MPSKernelInOut fields a kernel does not use. A null pointer resolution: a store
+    * or a copy of it is fine, a sample or read through it still refuses ("a texture
+    * through a null pointer" where the texture is resolved). */
+   if (!strncmp(n->part[0], "get_null_", 9)) {
+      struct air_ptr np = { .class = AIR_PTR_NONE };
+      air_set(c, &in->base, air_val_ptr(c, np));
+      return true;
+   }
    if (!parse_tex_name(n->part[0], &t))
       return air_error(c, "intrinsic: air.%s (a texture name this cannot take apart)",
                        n->part[0]);

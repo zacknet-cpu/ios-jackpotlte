@@ -126,6 +126,10 @@ struct air_ctx {
 
    /* translated values, keyed on const struct air_value * */
    struct hash_table *values;
+   /* 11-29: pointers stored into this function's private memory, by constant byte
+    * offset (key offset+1): translation-time store-to-load forwarding, see
+    * ptr_slot_store / ptr_slot_load in air_to_nir.c */
+   struct hash_table *ptr_slots;
    /* air_block * -> nir_block * */
    struct hash_table *blocks;
    /* a cursor in each block, before its terminator, where phi stores go */

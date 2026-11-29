@@ -96,6 +96,22 @@
 static void
 texel_value(unsigned slot, unsigned x, unsigned y, unsigned z, float out[4])
 {
+   /* 11-29: AIR_RUN_TEXFILL=unit -- the same distinguishable pattern scaled into
+    * [0, 1] ((x+1)/8 + slot/16, ...), for shaders whose control flow reads a
+    * texture as a 0..1 map (ARKitCore blur_cubemap: the loop count follows its
+    * 'roughness' texture, and 100+ made every run exceed the job limit) */
+   static int unit = -1;
+   if (unit < 0) {
+      const char *e = getenv("AIR_RUN_TEXFILL");
+      unit = e && !strcmp(e, "unit");
+   }
+   if (unit) {
+      out[0] = (x + 1) / 8.0f + slot / 16.0f;
+      out[1] = (y + 1) / 8.0f;
+      out[2] = (x + y + z + 1) / 16.0f;
+      out[3] = 1.0f;
+      return;
+   }
    out[0] = 100.0f + x + 1000.0f * slot;
    out[1] = 200.0f + y;
    out[2] = 300.0f + x + y + z;
@@ -450,6 +466,74 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
  * any GPU work, and print texels (0,0) and (1,1). Test 2 (BlitLumaKernel_Uint) came back all
  * zeros on the Mali-G71 with a correct-looking shader and descriptors (11-29 trace, also with
  * PAN_MESA_DEBUG=linear): this says whether the fill ever reached the buffer the GPU reads. */
+/* 11-29: one test texture or image of any shape the corpus binds in a kernel: 1D,
+ * 1D/2D array (TEX_SIZE layers), 3D (TEX_SIZE deep), cube (6 faces) and cube array
+ * (2 cubes, 12 layer-faces). Layer/face/slice z is filled by the same rule as a 3D
+ * slice, texel (x, y, z) of slot n = (100+x+1000n, 200+y, 300+x+y+z, 400). NULL with
+ * a message for a shape it does not make (multisample, buffer, rect). */
+static struct pipe_resource *
+make_test_texture(struct pipe_screen *screen, struct pipe_context *pipe, const char *name,
+                  const char *what, unsigned slot, enum glsl_sampler_dim dim, bool arr,
+                  enum pipe_format fmt, bool isf, unsigned bind, unsigned *layers_out)
+{
+   enum pipe_texture_target target;
+   unsigned height = TEX_SIZE, depth0 = 1, layers = 1;
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      target = arr ? PIPE_TEXTURE_1D_ARRAY : PIPE_TEXTURE_1D;
+      height = 1;
+      layers = arr ? TEX_SIZE : 1;
+      break;
+   case GLSL_SAMPLER_DIM_2D:
+      target = arr ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
+      layers = arr ? TEX_SIZE : 1;
+      break;
+   case GLSL_SAMPLER_DIM_3D:
+      if (arr)
+         goto refuse;
+      target = PIPE_TEXTURE_3D;
+      depth0 = layers = TEX_SIZE;
+      break;
+   case GLSL_SAMPLER_DIM_CUBE:
+      target = arr ? PIPE_TEXTURE_CUBE_ARRAY : PIPE_TEXTURE_CUBE;
+      layers = arr ? 12 : 6;
+      break;
+   default:
+   refuse:
+      fprintf(stderr, "air_run: %s uses %s of a kind this harness does not bind (dim %u%s at %u)\n",
+              name, what, dim, arr ? ", array" : "", slot);
+      return NULL;
+   }
+   struct pipe_resource templ = {
+      .target = target, .format = fmt,
+      .width0 = TEX_SIZE, .height0 = height, .depth0 = depth0,
+      .array_size = target == PIPE_TEXTURE_3D ? 1 : layers,
+      .bind = bind,
+   };
+   struct pipe_resource *res = screen->resource_create(screen, &templ);
+   if (!res) {
+      fprintf(stderr, "air_run: the driver would not make %s %u (%s)\n", what, slot,
+              util_format_short_name(fmt));
+      return NULL;
+   }
+   static float texels[TEX_SIZE * TEX_SIZE * 12 * 4];
+   static int32_t itexels[TEX_SIZE * TEX_SIZE * 12 * 4];
+   for (unsigned z = 0; z < layers; z++)
+      for (unsigned y = 0; y < height; y++)
+         for (unsigned x = 0; x < TEX_SIZE; x++) {
+            unsigned k = ((z * height + y) * TEX_SIZE + x) * 4;
+            texel_value(slot, x, y, z, &texels[k]);
+            for (unsigned c = 0; c < 4; c++)
+               itexels[k + c] = (int32_t)texels[k + c];
+         }
+   struct pipe_box box = { .width = TEX_SIZE, .height = height, .depth = layers };
+   pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box,
+                         isf ? (const void *)texels : (const void *)itexels,
+                         TEX_SIZE * 4 * sizeof(float), height * TEX_SIZE * 4 * sizeof(float));
+   *layers_out = layers;
+   return res;
+}
+
 static void
 check_upload(struct pipe_context *pipe, struct pipe_resource *res, unsigned depth,
              bool is_float, const char *what, unsigned i)
@@ -1110,6 +1194,15 @@ air_sp_scratch_to_array(nir_shader *nir)
       nir_builder b = nir_builder_create(impl);
       nir_foreach_block(block, impl) {
          nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_irem) {
+               /* no TGSI opcode either: a - b * (a / b), C's sign rule (adaptative_lum) */
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               b.cursor = nir_before_instr(instr);
+               nir_def *x = nir_ssa_for_alu_src(&b, alu, 0), *y = nir_ssa_for_alu_src(&b, alu, 1);
+               nir_def_replace(&alu->def, nir_isub(&b, x, nir_imul(&b, nir_idiv(&b, x, y), y)));
+               progress = true;
+               continue;
+            }
             if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_uclz &&
                 nir_instr_as_alu(instr)->def.bit_size == 32) {
                nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -1323,6 +1416,10 @@ static unsigned block[3] = { GRID, GRID, 1 };
  * of its two images and quietly wrong for the other. The binding is src[0] and
  * the frontend always emits it as an immediate, so it can be read here.
  */
+/* 11-29: whether each image / texture slot is an array, beside the dim the shapes
+ * functions return (kept out of their signatures: one more parallel array) */
+static bool img_is_array[MAX_IMG], tex_is_array[MAX_IMG];
+
 static void
 image_shapes(nir_shader *cs, enum pipe_format fmt[MAX_IMG], bool isf[MAX_IMG],
              enum glsl_sampler_dim dim[MAX_IMG], bool seen[MAX_IMG], unsigned *num)
@@ -1381,6 +1478,7 @@ image_shapes(nir_shader *cs, enum pipe_format fmt[MAX_IMG], bool isf[MAX_IMG],
                break;
             }
             dim[b] = nir_intrinsic_image_dim(in);
+            img_is_array[b] = nir_intrinsic_image_array(in);
             seen[b] = true;
             *num = MAX2(*num, b + 1);
          }
@@ -1417,6 +1515,7 @@ texture_shapes(nir_shader *cs, enum pipe_format fmt[MAX_IMG], bool isf[MAX_IMG],
                fmt[b] = PIPE_FORMAT_R32G32B32A32_FLOAT; isf[b] = true; break;
             }
             dim[b] = t->sampler_dim;
+            tex_is_array[b] = t->is_array;
             seen[b] = true;
             *num = MAX2(*num, b + 1);
          }
@@ -1857,45 +1956,12 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
    struct pipe_resource *imgs[MAX_IMG] = { 0 };
    struct pipe_image_view ivs[MAX_IMG] = { 0 };
    for (unsigned i = 0; i < num_img; i++) {
-      if (idim[i] != GLSL_SAMPLER_DIM_2D && idim[i] != GLSL_SAMPLER_DIM_3D &&
-          idim[i] != GLSL_SAMPLER_DIM_CUBE) {
-         fprintf(stderr, "air_run: %s uses an image of a kind this harness does not bind "
-                         "(dim %u at %u)\n", name, idim[i], i);
+      unsigned depth = 1;
+      imgs[i] = make_test_texture(screen, pipe, name, "an image", i, idim[i], img_is_array[i],
+                                  ifmt[i], iisf[i],
+                                  PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW, &depth);
+      if (!imgs[i])
          return 1;
-      }
-      /* 11-29: a cube is six faces of TEX_SIZE x TEX_SIZE (ARKitCore's cubemap kernels); the
-       * face is the third coordinate, as the frontend now builds it */
-      bool cube = idim[i] == GLSL_SAMPLER_DIM_CUBE;
-      unsigned depth = idim[i] == GLSL_SAMPLER_DIM_3D ? TEX_SIZE : cube ? 6 : 1;
-      struct pipe_resource itempl = {
-         .target = cube ? PIPE_TEXTURE_CUBE
-                        : idim[i] == GLSL_SAMPLER_DIM_3D ? PIPE_TEXTURE_3D : PIPE_TEXTURE_2D,
-         .format = ifmt[i],
-         .width0 = TEX_SIZE, .height0 = TEX_SIZE, .depth0 = cube ? 1 : depth,
-         .array_size = cube ? 6 : 1,
-         .bind = PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW,
-      };
-      imgs[i] = screen->resource_create(screen, &itempl);
-      if (!imgs[i]) {
-         fprintf(stderr, "air_run: the driver would not make image %u (%s)\n", i,
-                 util_format_short_name(ifmt[i]));
-         return 1;
-      }
-      float texels[TEX_SIZE * TEX_SIZE * 8 * 4];      /* 3D (TEX_SIZE deep) or a cube (6) */
-      int32_t itexels[TEX_SIZE * TEX_SIZE * 8 * 4];
-      for (unsigned z = 0; z < depth; z++)
-         for (unsigned y = 0; y < TEX_SIZE; y++)
-            for (unsigned x = 0; x < TEX_SIZE; x++) {
-               unsigned k = ((z * TEX_SIZE + y) * TEX_SIZE + x) * 4;
-               texel_value(i, x, y, z, &texels[k]);
-               for (unsigned c = 0; c < 4; c++)
-                  itexels[k + c] = (int32_t)texels[k + c];
-            }
-      struct pipe_box box = { .width = TEX_SIZE, .height = TEX_SIZE, .depth = depth };
-      pipe->texture_subdata(pipe, imgs[i], 0, PIPE_MAP_WRITE, &box,
-                            iisf[i] ? (const void *)texels : (const void *)itexels,
-                            TEX_SIZE * 4 * sizeof(float),
-                            TEX_SIZE * TEX_SIZE * 4 * sizeof(float));
       check_upload(pipe, imgs[i], depth, iisf[i], "image", i);
       ivs[i] = (struct pipe_image_view){
          .resource = imgs[i],
@@ -1929,45 +1995,11 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
    for (unsigned i = 0; i < num_tex; i++) {
       if (!tex_used[i])
          continue;
-      if (tdim[i] != GLSL_SAMPLER_DIM_2D && tdim[i] != GLSL_SAMPLER_DIM_3D &&
-          tdim[i] != GLSL_SAMPLER_DIM_CUBE) {
-         fprintf(stderr, "air_run: %s fetches a texture of a kind this harness does not "
-                         "bind (dim %u at %u)\n", name, tdim[i], i);
+      unsigned depth = 1;
+      texes[i] = make_test_texture(screen, pipe, name, "a texture", i, tdim[i], tex_is_array[i],
+                                   tfmt[i], tisf[i], PIPE_BIND_SAMPLER_VIEW, &depth);
+      if (!texes[i])
          return 1;
-      }
-      /* 11-29: a cube is six faces of TEX_SIZE x TEX_SIZE (ARKitCore's cubemap kernels); the
-       * face is the third coordinate, as the frontend now builds it */
-      bool cube = tdim[i] == GLSL_SAMPLER_DIM_CUBE;
-      unsigned depth = tdim[i] == GLSL_SAMPLER_DIM_3D ? TEX_SIZE : cube ? 6 : 1;
-      struct pipe_resource ttempl = {
-         .target = cube ? PIPE_TEXTURE_CUBE
-                        : tdim[i] == GLSL_SAMPLER_DIM_3D ? PIPE_TEXTURE_3D : PIPE_TEXTURE_2D,
-         .format = tfmt[i],
-         .width0 = TEX_SIZE, .height0 = TEX_SIZE, .depth0 = cube ? 1 : depth,
-         .array_size = cube ? 6 : 1,
-         .bind = PIPE_BIND_SAMPLER_VIEW,
-      };
-      texes[i] = screen->resource_create(screen, &ttempl);
-      if (!texes[i]) {
-         fprintf(stderr, "air_run: the driver would not make texture %u (%s)\n", i,
-                 util_format_short_name(tfmt[i]));
-         return 1;
-      }
-      float texels[TEX_SIZE * TEX_SIZE * 8 * 4];      /* 3D (TEX_SIZE deep) or a cube (6) */
-      int32_t itexels[TEX_SIZE * TEX_SIZE * 8 * 4];
-      for (unsigned z = 0; z < depth; z++)
-         for (unsigned y = 0; y < TEX_SIZE; y++)
-            for (unsigned x = 0; x < TEX_SIZE; x++) {
-               unsigned k = ((z * TEX_SIZE + y) * TEX_SIZE + x) * 4;
-               texel_value(i, x, y, z, &texels[k]);
-               for (unsigned c = 0; c < 4; c++)
-                  itexels[k + c] = (int32_t)texels[k + c];
-            }
-      struct pipe_box tbox = { .width = TEX_SIZE, .height = TEX_SIZE, .depth = depth };
-      pipe->texture_subdata(pipe, texes[i], 0, PIPE_MAP_WRITE, &tbox,
-                            tisf[i] ? (const void *)texels : (const void *)itexels,
-                            TEX_SIZE * 4 * sizeof(float),
-                            TEX_SIZE * TEX_SIZE * 4 * sizeof(float));
       check_upload(pipe, texes[i], depth, tisf[i], "texture", i);
       struct pipe_sampler_view vtempl = { 0 };
       u_sampler_view_default_template(&vtempl, texes[i], texes[i]->format);
@@ -2125,15 +2157,17 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
       unsigned depth = idim[i] == GLSL_SAMPLER_DIM_3D ? TEX_SIZE : 1;
       void *pix = pipe->texture_map(pipe, imgs[i], 0, PIPE_MAP_READ,
                                     &(struct pipe_box){ .width = TEX_SIZE,
-                                                        .height = TEX_SIZE,
+                                                        /* a 1D image is one row (11-29) */
+                                                        .height = imgs[i]->height0,
                                                         .depth = depth }, &xfer);
       if (!pix) {
          fprintf(stderr, "air_run: image %u could not be read back\n", i);
          return 1;
       }
-      printf("air_run: image %u after the dispatch, texels (0,0) and (1,1):\n", i);
+      bool one_row = imgs[i]->height0 == 1;
+      printf("air_run: image %u after the dispatch, texels (0,0) and (1,%u):\n", i, one_row ? 0 : 1);
       for (unsigned t = 0; t < 2; t++) {
-         unsigned x = t, y = t;
+         unsigned x = t, y = one_row ? 0 : t;
          for (unsigned c = 0; c < 4; c++) {
             unsigned k = (y * (xfer->stride / (4 * sizeof(float))) + x) * 4 + c;
             if (iisf[i])
@@ -2388,10 +2422,20 @@ main(int argc, char **argv)
          int used = 0;
          if (sscanf(e, "%u=%lli%n", &idx, &val, &used) != 2 || used <= 0)
             break;
+         /* 11-29: INDEX=W0:W1[:W2:W3] gives a wide constant its further 64-bit words */
+         unsigned long long more[3] = { 0 };
+         for (unsigned m = 0; m < 3 && e[used] == ':'; m++) {
+            int u2 = 0;
+            if (sscanf(e + used + 1, "%lli%n", &more[m], &u2) != 1 || u2 <= 0)
+               break;
+            used += 1 + u2;
+         }
          bool found = false;
          for (unsigned k = 0; k < num_fc; k++)
             if (fc[k].index == idx) {
                fc[k].bits = (uint64_t)val;
+               for (unsigned m = 0; m < 3; m++)
+                  fc[k].more[m] = more[m];
                fc[k].undefined = false;
                found = true;
                printf("air_run: function constant %u (%s) = %llu (AIR_RUN_FC)\n", idx,
@@ -2856,7 +2900,7 @@ main(int argc, char **argv)
        * sample one (background_cube_frag, the radiance/irradiance converters). Six
        * faces of TEX_SIZE x TEX_SIZE, face f filled as slice z = f, as the compute
        * path does. */
-      bool cube = dim == GLSL_SAMPLER_DIM_CUBE && !is_array;
+      bool cube = dim == GLSL_SAMPLER_DIM_CUBE;   /* and a cube array: 2 cubes, 12 layer-faces */
       if (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D &&
           dim != GLSL_SAMPLER_DIM_3D && !cube) {
          fprintf(stderr, "air_run: %s samples a texture of a kind this harness does not "
@@ -2878,15 +2922,16 @@ main(int argc, char **argv)
        * in array_size rather than depth0 -- which is why depth0 and the box's
        * depth part company here.
        */
-      if (is_array)
+      if (cube)
+         target = is_array ? PIPE_TEXTURE_CUBE_ARRAY : PIPE_TEXTURE_CUBE;
+      else if (is_array)
          target = dim == GLSL_SAMPLER_DIM_1D ? PIPE_TEXTURE_1D_ARRAY
                                              : PIPE_TEXTURE_2D_ARRAY;
       else if (dim == GLSL_SAMPLER_DIM_1D)
          target = PIPE_TEXTURE_1D;
-      else if (cube)
-         target = PIPE_TEXTURE_CUBE;
       unsigned height = dim == GLSL_SAMPLER_DIM_1D ? 1 : TEX_SIZE;
-      unsigned slices = cube ? 6 : (target == PIPE_TEXTURE_3D || is_array) ? TEX_SIZE : 1;
+      unsigned slices = cube ? (is_array ? 12 : 6)
+                             : (target == PIPE_TEXTURE_3D || is_array) ? TEX_SIZE : 1;
       unsigned tex_z = slices > 1 ? TEX_Y : 0;
 
       struct pipe_resource ttempl = {
@@ -2900,8 +2945,8 @@ main(int argc, char **argv)
       struct pipe_box box = { .width = TEX_SIZE, .height = height, .depth = slices };
       struct pipe_resource *texes[PIPE_MAX_SAMPLERS] = { 0 };
       for (unsigned slot = 0; slot < num_tex && slot < PIPE_MAX_SAMPLERS; slot++) {
-         float texels[TEX_SIZE * TEX_SIZE * MAX2(TEX_SIZE, 6) * 4];
-         int32_t itexels[TEX_SIZE * TEX_SIZE * MAX2(TEX_SIZE, 6) * 4];
+         float texels[TEX_SIZE * TEX_SIZE * MAX2(TEX_SIZE, 12) * 4];
+         int32_t itexels[TEX_SIZE * TEX_SIZE * MAX2(TEX_SIZE, 12) * 4];
          texes[slot] = screen->resource_create(screen, &ttempl);
          if (shadow) {
             /* one float per texel, not four, and a depth row is a quarter as wide */
