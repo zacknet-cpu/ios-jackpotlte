@@ -5,5 +5,5 @@ install-name:    '/usr/lib/libSystem.B.dylib'
 current-version: 1319
 exports:
   - targets:     [ arm64-ios ]
-    symbols:     [ _dlopen, _dlsym, _snprintf, _write, _atoi, dyld_stub_binder ]
+    symbols:     [ _dlopen, _dlsym, _snprintf, _write, _atoi, _mach_absolute_time, _mach_timebase_info, dyld_stub_binder ]
 ...
