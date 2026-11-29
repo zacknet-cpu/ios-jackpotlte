@@ -2459,6 +2459,11 @@ main(int argc, char **argv)
     * a shader which stored nothing.
     */
    unsigned read_rt = ~0u;
+   /* 11-29: the components the shader's output HAS. A `float` return
+    * (scn_hdr_luminance_frag) leaves G, B and A of the RGBA target undefined:
+    * the Mali-G71 replicated R, softpipe left whatever was there, and the
+    * comparison reported a DIFF about nothing. Only these are printed. */
+   unsigned rt_comps = 4;
    nir_foreach_variable_with_modes(var, fs, nir_var_shader_out) {
       if (var->data.location < FRAG_RESULT_DATA0)
          continue;
@@ -2466,6 +2471,7 @@ main(int argc, char **argv)
       if (idx >= read_rt)
          continue;
       read_rt = idx;
+      rt_comps = MAX2(glsl_get_vector_elements(glsl_without_array(var->type)), 1);
       enum glsl_base_type base = glsl_get_base_type(glsl_without_array(var->type));
       if (base != GLSL_TYPE_FLOAT && base != GLSL_TYPE_FLOAT16 &&
           base != GLSL_TYPE_DOUBLE) {
@@ -3040,7 +3046,7 @@ main(int argc, char **argv)
           want_disasm ? ", ir3's instructions are above" : "");
    printf("air_run: the pixel at (0, 0) of render target %u came back as:\n",
           read_rt);
-   for (unsigned c = 0; c < 4; c++) {
+   for (unsigned c = 0; c < rt_comps && c < 4; c++) {
       if (rt_is_half)
          printf("  %.9g\n", (double)_mesa_half_to_float(((uint16_t *)pix)[c]));
       else if (rt_is_float)
