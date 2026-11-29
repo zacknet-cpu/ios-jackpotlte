@@ -1,0 +1,32 @@
+panfrost (Redwood): PAN_MESA_DEBUG=trace decodes the job chain we submitted.
+
+Our drm face returns the kernel's job number in drm_panfrost_submit.jc (jackpotlte_drm.c
+submit: request->jc = seq), so pan_jm.c's pandecode_jc(submit.jc) after the ioctl decoded
+address 0x83a3 (= job 33699) and aborted with 'Access to unknown memory' on the phone
+(11-29, air_run clearFragment01). Decode from first_job_desc instead. Trace/sync only;
+no effect without PAN_MESA_DEBUG. Use PANDECODE_DUMP_FILE=stderr on the phone (the
+runner's working directory is not writable).
+
+--- a/src/gallium/drivers/panfrost/pan_jm.c	2026-11-28 20:25:58.901529803 -0500
++++ b/src/gallium/drivers/panfrost/pan_jm.c	2026-11-28 20:25:59.626399566 -0500
+@@ -182,15 +182,18 @@
+       if (ret)
+          return errno;
+ 
++      /* Redwood: our drm face (userspace/libjackpotlte jackpotlte_drm.c submit)
++       * hands the kernel's job number back in submit.jc, so decode the chain
++       * from the address we submitted, not from what the ioctl left there. */
+       if (dev->debug & PAN_DBG_TRACE)
+-         pandecode_jc(dev->decode_ctx, submit.jc, panfrost_device_gpu_id(dev));
++         pandecode_jc(dev->decode_ctx, first_job_desc, panfrost_device_gpu_id(dev));
+ 
+       if (dev->debug & PAN_DBG_DUMP)
+          pandecode_dump_mappings(dev->decode_ctx);
+ 
+       /* Jobs won't be complete if blackhole rendering, that's ok */
+       if (!ctx->is_noop && dev->debug & PAN_DBG_SYNC)
+-         pandecode_abort_on_fault(dev->decode_ctx, submit.jc, panfrost_device_gpu_id(dev));
++         pandecode_abort_on_fault(dev->decode_ctx, first_job_desc, panfrost_device_gpu_id(dev));
+    }
+ 
+    return 0;
