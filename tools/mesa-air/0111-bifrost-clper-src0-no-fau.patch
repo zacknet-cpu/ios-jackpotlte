@@ -1,0 +1,22 @@
+panfrost/bifrost (Redwood): CLPER's source 0 never reads a FAU word or constant (copied to a register).
+
+After 0110 compute_apl_fast still asserted, now in bi_pack_add_clper_old_i32: the packer takes CLPER's
+value only from register read slots 0-2. bi_reads_temps already keeps temporaries out; bi_lower_fau now
+copies a uniform/constant source 0 into a register, as it does for staging sources.
+
+--- a/src/panfrost/compiler/bifrost/bi_schedule.c	2026-11-28 23:20:17.841408486 -0500
++++ b/src/panfrost/compiler/bifrost/bi_schedule.c	2026-11-28 23:20:17.850427786 -0500
+@@ -2006,6 +2006,13 @@
+    if (bi_is_staging_src(ins, s))
+       return (src.type != BI_INDEX_CONSTANT) && (src.type != BI_INDEX_FAU);
+ 
++   /* Redwood: CLPER's value (source 0) must come through a register read port: the
++    * packer takes slots 0-2 only ((1 << src0) & 0x7 in bi_pack_add_clper*_i32). A
++    * uniform or constant there (a broadcast folded into a FAU read) asserted on the
++    * Mali-G71 (QuartzCore compute_apl_fast, 11-29); copy it to a register. */
++   if ((ins->op == BI_OPCODE_CLPER_I32 || ins->op == BI_OPCODE_CLPER_OLD_I32) && s == 0)
++      return (src.type != BI_INDEX_CONSTANT) && (src.type != BI_INDEX_FAU);
++
+    if (src.type == BI_INDEX_CONSTANT) {
+       /* Allow fast zero */
+       if (src.value == 0 && bi_opcode_props[ins->op].fma && bi_reads_zero(ins))

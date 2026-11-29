@@ -358,7 +358,8 @@ fill_buffer(unsigned index, uint8_t *bits, unsigned bytes)
  * its own that is a separate run.
  */
 static nir_shader *
-quad_vertex_shader(const nir_shader_compiler_options *options, unsigned num_varyings)
+quad_vertex_shader(const nir_shader_compiler_options *options, unsigned num_varyings,
+                   nir_shader *fs)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "quad");
    nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
@@ -388,16 +389,49 @@ quad_vertex_shader(const nir_shader_compiler_options *options, unsigned num_vary
          d = v;
       }
    }
-   for (unsigned i = 0; i < num_varyings; i++) {
-      nir_variable *v = nir_variable_create(b.shader, nir_var_shader_out,
-                                            glsl_vec4_type(), "varying");
-      v->data.location = VARYING_SLOT_VAR0 + i;
-      v->data.driver_location = 1 + i;
-      v->data.interpolation = INTERP_MODE_SMOOTH;
-      nir_store_var(&b, v, nir_imm_vec4(&b, c, d, c, 1.0f), 0xf);
+   /* 11-29: each output now has the fragment input's own location, type (component count,
+    * float / half / integer) and interpolation. Writing every varying as a vec4 at VAR0 + i
+    * was invisible to softpipe but not to panfrost, which lays varyings out by type: QuartzCore's
+    * path_stroke fragments read four 1-component varyings and got zeros on the Mali. */
+   unsigned n = 0;
+   if (fs) {
+      nir_foreach_shader_in_variable(fv, fs) {
+         if (fv->data.location < VARYING_SLOT_VAR0)
+            continue;
+         const struct glsl_type *t = glsl_without_array(fv->type);
+         unsigned comps = glsl_get_vector_elements(t);
+         enum glsl_base_type bt = glsl_get_base_type(t);
+         if (comps < 1 || comps > 4 || glsl_type_is_array(fv->type))
+            continue;
+         nir_variable *v = nir_variable_create(b.shader, nir_var_shader_out, fv->type, "varying");
+         v->data.location = fv->data.location;
+         v->data.location_frac = fv->data.location_frac;
+         v->data.driver_location = 1 + n++;
+         v->data.interpolation = fv->data.interpolation;
+         nir_def *val;
+         if (bt == GLSL_TYPE_INT || bt == GLSL_TYPE_UINT)
+            val = nir_imm_ivec4(&b, TEX_X, TEX_Y, TEX_X, 1);
+         else if (bt == GLSL_TYPE_INT16 || bt == GLSL_TYPE_UINT16)
+            val = nir_u2u16(&b, nir_imm_ivec4(&b, TEX_X, TEX_Y, TEX_X, 1));
+         else if (bt == GLSL_TYPE_FLOAT16)
+            val = nir_f2f16(&b, nir_imm_vec4(&b, c, d, c, 1.0f));
+         else
+            val = nir_imm_vec4(&b, c, d, c, 1.0f);
+         nir_store_var(&b, v, nir_trim_vector(&b, val, comps), (1u << comps) - 1);
+      }
+   } else {
+      for (unsigned i = 0; i < num_varyings; i++) {
+         nir_variable *v = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "varying");
+         v->data.location = VARYING_SLOT_VAR0 + i;
+         v->data.driver_location = 1 + i;
+         v->data.interpolation = INTERP_MODE_SMOOTH;
+         nir_store_var(&b, v, nir_imm_vec4(&b, c, d, c, 1.0f), 0xf);
+      }
+      n = num_varyings;
    }
    b.shader->num_inputs = 1;
-   b.shader->num_outputs = 1 + num_varyings;
+   b.shader->num_outputs = 1 + n;
    return b.shader;
 }
 
@@ -2195,7 +2229,7 @@ main(int argc, char **argv)
       });
    pipe->bind_vertex_elements_state(pipe, velem);
 
-   nir_shader *vs = quad_vertex_shader(options, info.num_varyings);
+   nir_shader *vs = quad_vertex_shader(options, info.num_varyings, fs);
    finalize_for_gallium(vs, screen);
    void *vs_cso = pipe->create_vs_state(pipe, &(struct pipe_shader_state){
       .type = PIPE_SHADER_IR_NIR, .ir.nir = vs,
