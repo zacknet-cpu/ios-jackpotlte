@@ -1303,6 +1303,22 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
       .block = { block[0], block[1], block[2] },
       .grid = { 1, 1, 1 },
    };
+   /* A [[threadgroup(n)]] buffer argument is sized at dispatch (Metal's
+    * setThreadgroupMemoryLength:atIndex:); the frontend places it after the shader's own
+    * threadgroup arrays and the dispatcher asks for the space as variable_shared_mem. air_run
+    * asked for none, so QuartzCore's APL kernels wrote their tg_mem through a zero-sized
+    * workgroup-memory window and the Mali took a write fault at 0x80 (11-29, also with --zero).
+    * AIR_RUN_TGMEM=N sets the bytes (default 16384; the Mali-G71 allows 32 KB). */
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      if (info->resources[i].kind != AIR_RESOURCE_THREADGROUP_BUFFER)
+         continue;
+      const char *e = getenv("AIR_RUN_TGMEM");
+      unsigned v = e ? (unsigned)strtoul(e, NULL, 0) : 16384u;
+      grid.variable_shared_mem = v <= 32768u ? v : 32768u;
+      printf("air_run: %u bytes of threadgroup memory for its threadgroup buffer argument%s\n",
+             grid.variable_shared_mem, e ? " (AIR_RUN_TGMEM)" : "");
+      break;
+   }
    printf("air_run: dispatching %ux%ux%u threads in one workgroup; %u device buffer%s bound, "
           "%u of them written, filled with %s\n",
           block[0], block[1], block[2], num_ssbo, num_ssbo == 1 ? "" : "s", num_written,
