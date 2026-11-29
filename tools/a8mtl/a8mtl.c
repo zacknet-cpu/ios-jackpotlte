@@ -43,6 +43,115 @@ desc(id obj)
 	return obj ? m_s(m0(obj, S("description")), S("UTF8String")) : "(no error)";
 }
 
+static int abs_i(int v) { return v < 0 ? -v : v; }
+
+/* a8mtl render (11-29, P13 phase 3 item 3): a full-screen triangle through a vertex + fragment
+ * pipeline compiled from source at run time (newLibraryWithSource:), into a 4x4 RGBA8 target;
+ * the fragment colour is (pos.x / 4, pos.y / 4, 0, 1), so every pixel proves the rasterisation:
+ * R = (x + 0.5) / 4 * 255, G = (y + 0.5) / 4 * 255, B = 0, A = 255 (+-1). */
+static const char *render_src =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct V { float4 pos [[position]]; };\n"
+    "vertex V vs(uint vid [[vertex_id]]) {\n"
+    "  float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
+    "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
+    "fragment float4 fs(V in [[stage_in]]) {\n"
+    "  return float4(in.pos.x / 4.0, in.pos.y / 4.0, 0.0, 1.0); }\n";
+
+typedef struct { double r, g, b, a; } MTLClearColor;
+
+static int
+render_test(id dev)
+{
+	id (*m0)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+	id (*m_c)(id, SEL, const char *) = (id (*)(id, SEL, const char *))objc_msgSend;
+	id (*m_o)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+	id (*m_ooe)(id, SEL, id, id, id *) = (id (*)(id, SEL, id, id, id *))objc_msgSend;
+	id (*m_oe)(id, SEL, id, id *) = (id (*)(id, SEL, id, id *))objc_msgSend;
+	id (*m_u_o)(id, SEL, NSUInteger) = (id (*)(id, SEL, NSUInteger))objc_msgSend;
+	void (*m_u)(id, SEL, NSUInteger) = (void (*)(id, SEL, NSUInteger))objc_msgSend;
+	id (*m_td)(id, SEL, NSUInteger, NSUInteger, NSUInteger, signed char) =
+	    (id (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, signed char))objc_msgSend;
+	void (*m_cc)(id, SEL, MTLClearColor) = (void (*)(id, SEL, MTLClearColor))objc_msgSend;
+	void (*m_draw)(id, SEL, NSUInteger, NSUInteger, NSUInteger) =
+	    (void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger))objc_msgSend;
+	void (*m_get)(id, SEL, void *, NSUInteger, MTLRegion, NSUInteger) =
+	    (void (*)(id, SEL, void *, NSUInteger, MTLRegion, NSUInteger))objc_msgSend;
+	NSInteger (*m_i)(id, SEL) = (NSInteger (*)(id, SEL))objc_msgSend;
+
+	id err = 0;
+	id src = m_c(objc_getClass("NSString"), S("stringWithUTF8String:"), render_src);
+	id lib = m_ooe(dev, S("newLibraryWithSource:options:error:"), src, 0, &err);
+	if (!lib) {
+		P("a8mtl: render: newLibraryWithSource failed: %s\n", desc(err));
+		return 3;
+	}
+	id vf = m_o(lib, S("newFunctionWithName:"), m_c(objc_getClass("NSString"), S("stringWithUTF8String:"), "vs"));
+	id ff = m_o(lib, S("newFunctionWithName:"), m_c(objc_getClass("NSString"), S("stringWithUTF8String:"), "fs"));
+	if (!vf || !ff) {
+		P("a8mtl: render: functions missing (vs %p fs %p)\n", vf, ff);
+		return 4;
+	}
+	id pd = m0(m0(objc_getClass("MTLRenderPipelineDescriptor"), S("alloc")), S("init"));
+	m_o(pd, S("setVertexFunction:"), vf);
+	m_o(pd, S("setFragmentFunction:"), ff);
+	id ca0 = m_u_o(m0(pd, S("colorAttachments")), S("objectAtIndexedSubscript:"), 0);
+	m_u(ca0, S("setPixelFormat:"), 70);        /* MTLPixelFormatRGBA8Unorm */
+	err = 0;
+	id ps = m_oe(dev, S("newRenderPipelineStateWithDescriptor:error:"), pd, &err);
+	if (!ps) {
+		P("a8mtl: render: pipeline failed: %s\n", desc(err));
+		return 5;
+	}
+	P("a8mtl: render: library from source, pipeline made\n");
+	id td = m_td(objc_getClass("MTLTextureDescriptor"),
+	    S("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 70, 4, 4, 0);
+	m_u(td, S("setUsage:"), 5);             /* RenderTarget | ShaderRead */
+	m_u(td, S("setStorageMode:"), 0);
+	id tex = m_o(dev, S("newTextureWithDescriptor:"), td);
+	id rpd = m0(objc_getClass("MTLRenderPassDescriptor"), S("renderPassDescriptor"));
+	id rca = m_u_o(m0(rpd, S("colorAttachments")), S("objectAtIndexedSubscript:"), 0);
+	m_o(rca, S("setTexture:"), tex);
+	m_u(rca, S("setLoadAction:"), 2);       /* Clear */
+	m_u(rca, S("setStoreAction:"), 1);      /* Store */
+	MTLClearColor cc = { 0, 0, 1, 1 };
+	m_cc(rca, S("setClearColor:"), cc);
+	id q = m0(dev, S("newCommandQueue"));
+	id cb = m0(q, S("commandBuffer"));
+	id enc = m_o(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+	if (!enc) {
+		P("a8mtl: render: no render encoder\n");
+		return 6;
+	}
+	m_o(enc, S("setRenderPipelineState:"), ps);
+	m_draw(enc, S("drawPrimitives:vertexStart:vertexCount:"), 3, 0, 3);
+	m0(enc, S("endEncoding"));
+	m0(cb, S("commit"));
+	m0(cb, S("waitUntilCompleted"));
+	id cberr = m0(cb, S("error"));
+	P("a8mtl: render: command buffer status %ld%s%s\n", (long)m_i(cb, S("status")),
+	    cberr ? ", error " : "", cberr ? desc(cberr) : "");
+	unsigned char px[4 * 4 * 4];
+	for (int i = 0; i < 64; i++)
+		px[i] = 0xee;
+	MTLRegion r = { { 0, 0, 0 }, { 4, 4, 1 } };
+	m_get(tex, S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), px, 16, r, 0);
+	int bad = 0;
+	for (int y = 0; y < 4; y++)
+		for (int x = 0; x < 4; x++) {
+			unsigned char *p = px + (y * 4 + x) * 4;
+			int wr = (int)((x + 0.5) / 4.0 * 255.0 + 0.5), wg = (int)((y + 0.5) / 4.0 * 255.0 + 0.5);
+			int ok = abs_i(p[0] - wr) <= 1 && abs_i(p[1] - wg) <= 1 && p[2] <= 1 && p[3] >= 254;
+			if (!ok)
+				bad++;
+			P("a8mtl:   (%d,%d) %3u %3u %3u %3u (want %3d %3d 0 255)%s\n", x, y, p[0], p[1], p[2], p[3],
+			    wr, wg, ok ? "" : "  <-- differs");
+		}
+	P("a8mtl: render %s (%d of 16 pixels differ)\n", bad ? "FAIL" : "PASS", bad);
+	return bad ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -79,6 +188,8 @@ main(int argc, char **argv)
 	P("a8mtl: MTLCreateSystemDefaultDevice -> %s\n", dev ? m_s(m0(dev, S("name")), S("UTF8String")) : "nil");
 	if (!dev)
 		return 2;
+	if (argc > 1 && argv[1][0] == 'r' && argv[1][1] == 'e')        /* a8mtl render */
+		return render_test(dev);
 
 	id err = 0;
 	id path = m_c(objc_getClass("NSString"), S("stringWithUTF8String:"), libpath);
