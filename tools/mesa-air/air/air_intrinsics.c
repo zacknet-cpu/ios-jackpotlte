@@ -1026,6 +1026,46 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return true;
    }
 
+   /* 11-29 (VideoProcessing's TransitionDetection*): the relative shuffles. Same caveat as
+    * simd_shuffle: the SIMD group is this implementation's, not Metal's 32 lanes. */
+   if (!strcmp(op, "simd_shuffle_down") || !strcmp(op, "simd_shuffle_up") ||
+       !strcmp(op, "simd_shuffle_xor")) {
+      nir_def *d = air_get_ssa(c, in->operands[2]);
+      if (!d)
+         return false;
+      d = nir_u2u32(&c->b, d);
+      air_note(c, "air.%s moves lanes within the SIMD group this implementation has, which "
+                  "is not Metal's 32 lanes", n->part[0]);
+      nir_def *r = !strcmp(op, "simd_shuffle_down") ? nir_shuffle_down(&c->b, a0, d)
+                 : !strcmp(op, "simd_shuffle_up")   ? nir_shuffle_up(&c->b, a0, d)
+                                                    : nir_shuffle_xor(&c->b, a0, d);
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+
+   /* quad_shuffle / quad_broadcast(data, lane): the value of lane `lane` of this quad;
+    * quad_shuffle_down / _up(data, delta): of lane +-delta within the quad (wrapping, as the
+    * quad has no lanes beyond it). Lanes of a SIMD group, four to a quad. */
+   if (!strcmp(op, "quad_shuffle") || !strcmp(op, "quad_broadcast") ||
+       !strcmp(op, "quad_shuffle_down") || !strcmp(op, "quad_shuffle_up")) {
+      nir_def *v = air_get_ssa(c, in->operands[2]);
+      if (!v)
+         return false;
+      v = nir_u2u32(&c->b, v);
+      nir_def *inv = nir_load_subgroup_invocation(&c->b);
+      nir_def *base = nir_iand_imm(&c->b, inv, ~3u);
+      nir_def *within;
+      if (!strcmp(op, "quad_shuffle_down"))
+         within = nir_iand_imm(&c->b, nir_iadd(&c->b, inv, v), 3);
+      else if (!strcmp(op, "quad_shuffle_up"))
+         within = nir_iand_imm(&c->b, nir_isub(&c->b, inv, v), 3);
+      else
+         within = nir_iand_imm(&c->b, v, 3);
+      air_set(c, &in->base,
+              air_val_ssa(c, nir_shuffle(&c->b, a0, nir_ior(&c->b, base, within))));
+      return true;
+   }
+
    if (!strcmp(op, "quad_shuffle_xor")) {
       /* quad_shuffle_xor(data, mask) hands each lane the value of the lane
        * whose number is its own exclusive-ored with the mask. Within a quad
