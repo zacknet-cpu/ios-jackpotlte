@@ -601,12 +601,31 @@ run_selftest_frag(struct pipe_screen *screen)
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, fopts, "air_run_selftest_fs");
    nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_uvec4_type(), "c");
    out->data.location = FRAG_RESULT_DATA0;
-   nir_def *pos = nir_f2u32(&b, nir_load_frag_coord(&b));
-   nir_def *px = nir_iadd(&b, nir_channel(&b, pos, 0), nir_imul_imm(&b, nir_channel(&b, pos, 1), 4));
-   nir_def *lane = nir_load_subgroup_invocation(&b);
-   nir_def *v = nir_vec4(&b, lane, nir_ballot(&b, 1, 32, nir_imm_true(&b)),
-                         nir_read_invocation(&b, px, nir_imm_int(&b, 0)),
-                         nir_read_invocation(&b, px, nir_imm_int(&b, 1)));
+   nir_def *v;
+   bool deriv = !strcmp(selftest, "deriv");
+   if (deriv) {
+      /* 11-29 --selftest deriv: fragment derivatives, which Bifrost v6 builds from the
+       * same CLPER_OLD the compute selftests saw return 0. The corpus batches cannot see
+       * this: their varyings are constant over the quad, so a derivative of 0 is right
+       * there. Per pixel, as float bits: ddx_fine(x), ddy_fine(y) (both 1 everywhere),
+       * ddx_fine(x*x), ddy_coarse(y*y) (2x+1 and the coarse value of the quad's row 0). */
+      /* as a system-value VARIABLE, which finalize_for_gallium turns into the
+       * input softpipe needs (its load_frag_coord intrinsic reads zeros) */
+      nir_variable *fcv = nir_variable_create(b.shader, nir_var_system_value,
+                                              glsl_vec4_type(), "frag_coord");
+      fcv->data.location = SYSTEM_VALUE_FRAG_COORD;
+      nir_def *fc = nir_load_var(&b, fcv);
+      nir_def *fx = nir_channel(&b, fc, 0), *fy = nir_channel(&b, fc, 1);
+      v = nir_vec4(&b, nir_ddx_fine(&b, fx), nir_ddy_fine(&b, fy),
+                   nir_ddx_fine(&b, nir_fmul(&b, fx, fx)), nir_ddy_coarse(&b, nir_fmul(&b, fy, fy)));
+   } else {
+      nir_def *pos = nir_f2u32(&b, nir_load_frag_coord(&b));
+      nir_def *px = nir_iadd(&b, nir_channel(&b, pos, 0), nir_imul_imm(&b, nir_channel(&b, pos, 1), 4));
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      v = nir_vec4(&b, lane, nir_ballot(&b, 1, 32, nir_imm_true(&b)),
+                   nir_read_invocation(&b, px, nir_imm_int(&b, 0)),
+                   nir_read_invocation(&b, px, nir_imm_int(&b, 1)));
+   }
    nir_store_var(&b, out, v, 0xf);
    b.shader->num_outputs = 1;
    nir_shader *fs = b.shader;
@@ -661,12 +680,22 @@ run_selftest_frag(struct pipe_screen *screen)
       fprintf(stderr, "air_run: selftest frag: no read-back\n");
       return 1;
    }
-   printf("air_run: selftest frag on %s, per pixel: lane ballot(true) read_inv(px,0) read_inv(px,1)\n",
-          screen->get_name(screen));
+   if (deriv)
+      printf("air_run: selftest deriv on %s, per pixel: ddx_fine(x) ddy_fine(y) ddx_fine(x*x) "
+             "ddy_coarse(y*y)\n", screen->get_name(screen));
+   else
+      printf("air_run: selftest frag on %s, per pixel: lane ballot(true) read_inv(px,0) read_inv(px,1)\n",
+             screen->get_name(screen));
    for (unsigned y = 0; y < 4; y++)
       for (unsigned x = 0; x < 4; x++) {
          uint32_t *q = p + y * (xfer->stride / 4) + x * 4;
-         printf("  px%02u (%u,%u): %10u %10u %10u %10u\n", x + 4 * y, x, y, q[0], q[1], q[2], q[3]);
+         if (deriv) {
+            float f[4];
+            memcpy(f, q, sizeof(f));
+            printf("  px%02u (%u,%u): %g %g %g %g\n", x + 4 * y, x, y, f[0], f[1], f[2], f[3]);
+         } else {
+            printf("  px%02u (%u,%u): %10u %10u %10u %10u\n", x + 4 * y, x, y, q[0], q[1], q[2], q[3]);
+         }
       }
    pipe->texture_unmap(pipe, xfer);
    pipe->destroy(pipe);
@@ -676,7 +705,7 @@ run_selftest_frag(struct pipe_screen *screen)
 static int
 run_selftest(struct pipe_screen *screen)
 {
-   if (!strcmp(selftest, "frag"))
+   if (!strcmp(selftest, "frag") || !strcmp(selftest, "deriv"))
       return run_selftest_frag(screen);
    const nir_shader_compiler_options *opts =
       screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_COMPUTE);
