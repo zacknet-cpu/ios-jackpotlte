@@ -1486,6 +1486,14 @@ tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
 static bool
 tex_flag(struct air_ctx *c, const struct air_inst *in, unsigned operand, uint64_t *out)
 {
+   /* 11-29: a trailing flag the call does not carry is 0, not operands[] past its end:
+    * air.get_num_mip_levels_depth_2d(tex) has one argument, and reading the next
+    * one crashed air_run on the phone (quad_display_depth2D, signal 11 in tex_flag)
+    * where x86 happened to read something non-constant and refused instead */
+   if (operand >= in->num_operands) {
+      *out = 0;
+      return true;
+   }
    if (!air_const_uint(in->operands[operand], out))
       return air_error(c, "intrinsic: argument %u is not a constant", operand - 1);
    return true;
@@ -1775,8 +1783,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * from the data, so anything else is refused rather than assumed.
     */
    if (t.depth) {
-      uint64_t plane;
-      if (!tex_flag(c, in, arg, &plane))
+      /* a query (get_num_mip_levels_depth_*) carries no selector at all: depth */
+      uint64_t plane = 1;
+      if (arg < in->num_operands && !tex_flag(c, in, arg, &plane))
          return false;
       if (plane != 1)
          return air_error(c, "intrinsic: air.%s with aspect %u (only 1 is understood)",
