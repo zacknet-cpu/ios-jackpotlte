@@ -1,0 +1,26 @@
+panfrost/bifrost (Redwood): cube coordinates use the lowered FRCP on GPUs without fp32 transcendentals (Mali-G71).
+
+bi_emit_cube_coord called bi_frcp_f32 directly; on the G71 (BIFROST_NO_FP32_TRANSCENDENTALS) that instruction does
+not exist and ARKitCore's cube kernels raised INSTR_INVALID_ENC (11-29). Use bi_lower_frcp_32 like the frcp ALU path.
+
+diff -ru a/src/panfrost/compiler/bifrost_compile.c b/src/panfrost/compiler/bifrost_compile.c
+--- a/src/panfrost/compiler/bifrost_compile.c	2026-11-29 13:42:56.977696476 -0500
++++ b/src/panfrost/compiler/bifrost_compile.c	2026-11-29 13:42:57.021185779 -0500
+@@ -3626,7 +3626,16 @@
+     *
+     * Take the reciprocal of max{x, y, z}
+     */
+-   bi_index rcp = bi_frcp_f32(b, maxxyz);
++   /* Redwood: the Mali-G71 (BIFROST_NO_FP32_TRANSCENDENTALS) has no FRCP.f32 -- this direct
++    * use bypassed the quirk every other frcp honours, and ARKitCore's cube-sampling kernels
++    * raised INSTR_INVALID_ENC (exception 0x51) on the phone, 11-29 */
++   bi_index rcp;
++   if (b->shader->quirks & BIFROST_NO_FP32_TRANSCENDENTALS) {
++      rcp = bi_temp(b->shader);
++      bi_lower_frcp_32(b, rcp, maxxyz);
++   } else {
++      rcp = bi_frcp_f32(b, maxxyz);
++   }
+ 
+    /* Calculate 0.5 * (1.0 / max{x, y, z}) */
+    bi_index fma1 = bi_fma_f32(b, rcp, bi_imm_f32(0.5f), bi_negzero());
