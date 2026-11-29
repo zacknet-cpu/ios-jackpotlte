@@ -4071,10 +4071,74 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
  * a missing operand from a reachable block is a refusal and only an edge the
  * entry cannot reach at all is passed over.
  */
+/* 11-29: a phi of pointers into ONE buffer whose byte offset differs between its
+ * operands -- a pointer induction variable (`p += stride` around a loop, ~20 MPSImage
+ * kernels) or a GEP chosen on two paths. The resource is decided here; only the
+ * offset is a run-time value, carried in a 32-bit register stored at the end of each
+ * predecessor like any phi's. Each operand is checked against the resource when its
+ * store is emitted (translate_body's phi stores), so an operand naming a different
+ * buffer still refuses -- after the fact rather than before, but before anything
+ * runs. Buffer classes only: a texture or sampler has no offset to carry. */
+static bool
+offset_phi_class(enum air_ptr_class k)
+{
+   return k == AIR_PTR_SSBO || k == AIR_PTR_UBO || k == AIR_PTR_SHARED ||
+          k == AIR_PTR_SCRATCH || k == AIR_PTR_CONSTANT_DATA;
+}
+
+static bool
+resolve_pointer_phi_offset(struct air_ctx *c, const struct air_inst *in, const struct air_val *base)
+{
+   if (!offset_phi_class(base->ptr.class))
+      return false;
+   nir_builder eb = nir_builder_at(nir_before_impl(c->b.impl));
+   nir_def *reg = nir_decl_reg(&eb, 1, 32, 0);
+   struct air_val *v = ralloc(c->mem_ctx, struct air_val);
+   *v = *base;
+   v->ptr.offset = nir_load_reg(&c->b, reg);
+   _mesa_hash_table_insert(c->phi_regs, in, reg);
+   air_set(c, &in->base, v);
+   return true;
+}
+
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable)
 {
    struct air_val *first = NULL;
+   bool missing = false, offsets_differ = false;
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k] || !reachable[in->targets[k]->index])
+         continue;
+      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+      if (!e) {
+         missing = true;   /* over a back edge: checked when its store is emitted */
+         continue;
+      }
+      struct air_val *ev = e->data;
+      if (ev && ev->kind == AIR_VAL_PTR && first && !same_ptr(&first->ptr, &ev->ptr) &&
+          first->ptr.class == ev->ptr.class && first->ptr.binding == ev->ptr.binding &&
+          first->ptr.is_image == ev->ptr.is_image) {
+         offsets_differ = true;
+         continue;
+      }
+      if (!ev || ev->kind != AIR_VAL_PTR)
+         return air_error(c, "instruction: a phi of pointers one of whose operands is "
+                             "%s", ev && ev->kind == AIR_VAL_PTR_SELECT
+                                      ? "itself a pointer chosen at run time"
+                                      : "not a resolved pointer");
+      if (!first)
+         first = ev;
+      else if (!same_ptr(&first->ptr, &ev->ptr))
+         return air_error(c, "instruction: a phi between pointers that name different "
+                             "places, which would have to be chosen at run time");
+   }
+   if ((missing || offsets_differ) && first) {
+      if (resolve_pointer_phi_offset(c, in, first))
+         return true;
+      return air_error(c, "instruction: a phi of pointers whose operand comes in over "
+                          "a loop edge, so which resource it is depends on the "
+                          "iteration");
+   }
    for (unsigned k = 0; k < in->num_operands; k++) {
       if (!in->targets[k] || !reachable[in->targets[k]->index])
          continue;
@@ -4293,7 +4357,21 @@ translate_body(struct air_ctx *c)
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
             c->b.cursor = *(nir_cursor *)ce->data;
-            nir_def *val = air_get_ssa(c, in->operands[k]);
+            nir_def *val;
+            if (in->base.type->kind == AIR_TYPE_POINTER) {
+               /* a pointer phi carrying its offset (resolve_pointer_phi_offset) */
+               struct air_val *pv = air_get(c, &in->base);
+               struct air_val *ov = air_get(c, in->operands[k]);
+               if (!pv || !ov)
+                  return false;
+               if (ov->kind != AIR_VAL_PTR || ov->ptr.class != pv->ptr.class ||
+                   ov->ptr.binding != pv->ptr.binding || ov->ptr.is_image != pv->ptr.is_image)
+                  return air_error(c, "instruction: a phi of pointers whose loop-carried "
+                                      "operand names a different resource");
+               val = ov->ptr.offset ? ov->ptr.offset : nir_imm_int(&c->b, 0);
+            } else {
+               val = air_get_ssa(c, in->operands[k]);
+            }
             if (!val)
                return false;
             nir_store_reg(&c->b, val, re->data);
