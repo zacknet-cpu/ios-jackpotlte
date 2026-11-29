@@ -1,0 +1,111 @@
+panfrost/bifrost (Redwood): one-lane subgroups on Bifrost v6 (Mali-G71/G72).
+
+Measured on the G71 with air_run --selftest (11-29): WMASK raises INSTR_INVALID_ENC, and CLPER_OLD reads 0 from every
+lane in compute (constant or register lane), so ballot / read_invocation / shuffle / elect cannot be built from them
+(0114/0115 did not help: the shuffle loops never ended). pan_subgroup_size(6) is now 1 and a NIR pass rewrites every
+subgroup operation for a one-lane subgroup before nir_lower_subgroups. Exact by construction; Metal shaders that read
+threads_per_simdgroup see 1. Fine derivatives keep their own CLPER path.
+
+diff -ru a/src/panfrost/compiler/bifrost_compile.c b/src/panfrost/compiler/bifrost_compile.c
+--- a/src/panfrost/compiler/bifrost_compile.c	2026-11-29 10:33:16.479272694 -0500
++++ b/src/panfrost/compiler/bifrost_compile.c	2026-11-29 10:33:16.488528795 -0500
+@@ -1714,6 +1714,73 @@
+  * Older Bifrost hardware has a limited CLPER instruction. Add a safe helper
+  * that uses the hardware functionality if available and lowers otherwise.
+  */
++/* Redwood: subgroup operations for a ONE-LANE subgroup (pan_subgroup_size(6) == 1). Every
++ * cross-lane read sees only the lane itself, so each operation is its own value or a constant.
++ * Runs before nir_lower_subgroups on Bifrost v6 (Mali-G71/G72), whose WMASK / CLPER_OLD do not
++ * work for this (11-29). */
++static bool
++bi_lower_subgroups_one_lane_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *r = NULL;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_subgroup_invocation:
++   case nir_intrinsic_first_invocation:
++      r = nir_imm_int(b, 0);
++      break;
++   case nir_intrinsic_ballot:
++   case nir_intrinsic_ballot_relaxed:
++      if (intr->def.num_components != 1)
++         return false;
++      r = nir_b2iN(b, intr->src[0].ssa, intr->def.bit_size);
++      break;
++   case nir_intrinsic_elect:
++      r = nir_imm_true(b);
++      break;
++   case nir_intrinsic_vote_all:
++   case nir_intrinsic_vote_any:
++      r = intr->src[0].ssa;
++      break;
++   case nir_intrinsic_vote_ieq:
++   case nir_intrinsic_vote_feq:
++      r = nir_imm_true(b);
++      break;
++   case nir_intrinsic_read_invocation:
++   case nir_intrinsic_read_first_invocation:
++   case nir_intrinsic_shuffle:
++   case nir_intrinsic_shuffle_xor:
++   case nir_intrinsic_shuffle_up:
++   case nir_intrinsic_shuffle_down:
++   case nir_intrinsic_quad_broadcast:
++   case nir_intrinsic_quad_swap_horizontal:
++   case nir_intrinsic_quad_swap_vertical:
++   case nir_intrinsic_quad_swap_diagonal:
++   case nir_intrinsic_reduce:
++   case nir_intrinsic_inclusive_scan:
++      r = intr->src[0].ssa;
++      break;
++   case nir_intrinsic_exclusive_scan: {
++      nir_op op = nir_intrinsic_reduction_op(intr);
++      nir_const_value id = nir_alu_binop_identity(op, intr->def.bit_size);
++      r = nir_build_imm(b, 1, intr->def.bit_size, &id);
++      if (intr->def.num_components > 1)
++         r = nir_replicate(b, r, intr->def.num_components);
++      break;
++   }
++   default:
++      return false;
++   }
++   nir_def_replace(&intr->def, r);
++   return true;
++}
++
++static bool
++bi_lower_subgroups_one_lane(nir_shader *nir)
++{
++   return nir_shader_intrinsics_pass(nir, bi_lower_subgroups_one_lane_instr,
++                                     nir_metadata_control_flow, NULL);
++}
++
+ /* Redwood diagnostic switches (11-29, the INSTR_INVALID_ENC hunt in QuartzCore's
+  * compute_apl_fast on the Mali-G71): read once from the environment, all off by default.
+  *   AIR_BI_CLPER_LANE_MASK=1  CLPER_OLD lanes masked to 0-3, lanes outside the 4-lane
+@@ -5498,6 +5565,9 @@
+     * we can implement reductions and scans on f16vec2 values without splitting
+     * to scalar first.
+     */
++   if (pan_subgroup_size(pan_arch(gpu_id)) == 1)
++      NIR_PASS(_, nir, bi_lower_subgroups_one_lane);
++
+    bool lower_subgroups_progress = false;
+    NIR_PASS(lower_subgroups_progress, nir, nir_lower_subgroups,
+       &(nir_lower_subgroups_options) {
+diff -ru a/src/panfrost/util/pan_ir.h b/src/panfrost/util/pan_ir.h
+--- a/src/panfrost/util/pan_ir.h	2026-11-29 10:33:16.479555394 -0500
++++ b/src/panfrost/util/pan_ir.h	2026-11-29 10:33:16.488065295 -0500
+@@ -430,7 +430,11 @@
+    else if (arch >= 7)
+       return 8;
+    else if (arch >= 6)
+-      return 4;
++      /* Redwood: 1 on Bifrost v6 (Mali-G71/G72). Measured on the G71 (11-29, air_run
++       * --selftest): it cannot execute WMASK, and CLPER_OLD reads 0 from every lane in compute,
++       * so no cross-lane operation works; a one-lane subgroup is exact (bifrost_compile.c
++       * bi_lower_subgroups_one_lane). Derivatives use their own CLPER path, not this. */
++      return 1;
+    else
+       return 1;
+ }
