@@ -377,6 +377,17 @@ quad_vertex_shader(const nir_shader_compiler_options *options, unsigned num_vary
     */
    float c = (TEX_X + 0.5f) / TEX_SIZE;
    float d = (TEX_Y + 0.5f) / TEX_SIZE;
+   /* AIR_RUN_TEXCOORD=U,V: another constant coordinate (11-29: QuartzCore's asg/blur fragments
+    * sample at +-0.5 texel from the centre of texel (1,1), exactly on texel edges, where a
+    * nearest sample may round either way on two implementations) */
+   {
+      const char *e = getenv("AIR_RUN_TEXCOORD");
+      float u, v;
+      if (e && sscanf(e, "%f,%f", &u, &v) == 2) {
+         c = u;
+         d = v;
+      }
+   }
    for (unsigned i = 0; i < num_varyings; i++) {
       nir_variable *v = nir_variable_create(b.shader, nir_var_shader_out,
                                             glsl_vec4_type(), "varying");
@@ -432,6 +443,17 @@ check_upload(struct pipe_context *pipe, struct pipe_resource *res, unsigned dept
       }
    printf("\n");
    pipe->texture_unmap(pipe, xfer);
+}
+
+/* AIR_RUN_BUFSIZE=N: bytes for a buffer whose size the shader does not declare (default 65536;
+ * 11-29: QuartzCore's APL kernels write their unsized 'destination' past 4 KB and the Mali took
+ * an MMU fault on the next page -- a harness input, not a GPU fault). */
+static unsigned
+unsized_buffer_bytes(void)
+{
+   const char *e = getenv("AIR_RUN_BUFSIZE");
+   unsigned v = e ? (unsigned)strtoul(e, NULL, 0) : 0;
+   return v >= 16 && v <= (64u << 20) ? v : 65536u;
 }
 
 static void
@@ -992,7 +1014,7 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
    unsigned num_ssbo = 0, num_written = 0;
    for (unsigned i = 0; i < info->num_resources; i++) {
       const struct air_resource *r = &info->resources[i];
-      unsigned bytes = r->size ? r->size : 4096;
+      unsigned bytes = r->size ? r->size : unsized_buffer_bytes();
       if (r->index >= ARRAY_SIZE(bufs))
          continue;
       uint8_t *bits = calloc(1, bytes);
@@ -1899,20 +1921,33 @@ main(int argc, char **argv)
    pipe->bind_rasterizer_state(pipe, rast);
 
    /* every constant buffer the shader reads, filled with the pattern */
+   struct pipe_shader_buffer fsb[32] = { 0 };
+   unsigned num_fsb = 0, fsb_mask = 0;
    for (unsigned i = 0; i < info.num_resources; i++) {
       const struct air_resource *r = &info.resources[i];
       if (r->kind != AIR_RESOURCE_CONSTANT_BUFFER && r->kind != AIR_RESOURCE_DEVICE_BUFFER)
          continue;
-      unsigned bytes = r->size ? r->size : 256;
+      unsigned bytes = r->size ? r->size
+                               : (r->kind == AIR_RESOURCE_DEVICE_BUFFER ? unsized_buffer_bytes() : 256);
       uint8_t *bits = malloc(bytes);
       unsigned from_file = fill_buffer(r->index, bits, bytes);
-      struct pipe_resource *buf = pipe_buffer_create(screen, PIPE_BIND_CONSTANT_BUFFER,
+      struct pipe_resource *buf = pipe_buffer_create(screen,
+                                                     PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER,
                                                      PIPE_USAGE_DEFAULT, bytes);
       pipe_buffer_write(pipe, buf, 0, bytes, bits);
       pipe->set_constant_buffer(pipe, PIPE_SHADER_FRAGMENT, r->index, false,
                                 &(struct pipe_constant_buffer){
                                    .buffer = buf, .buffer_size = bytes,
                                 });
+      /* 11-29: a fragment shader's device buffer reaches panfrost as an SSBO (the frontend's
+       * load_ssbo), and with only the constant-buffer binding panfrost asserted in
+       * panfrost_upload_ssbo_sysval (14 QuartzCore fragments). Bound both ways now. */
+      if (r->kind == AIR_RESOURCE_DEVICE_BUFFER && r->index < ARRAY_SIZE(fsb)) {
+         fsb[r->index] = (struct pipe_shader_buffer){ .buffer = buf, .buffer_size = bytes };
+         num_fsb = MAX2(num_fsb, r->index + 1);
+         if (r->write)
+            fsb_mask |= 1u << r->index;
+      }
       if (from_file)
          printf("air_run: %s buffer at index %u, %u bytes, %u of them from "
                 "AIR_RUN_BUFFER\n",
@@ -1924,6 +1959,8 @@ main(int argc, char **argv)
                 r->index, bytes);
       free(bits);
    }
+   if (num_fsb)
+      pipe->set_shader_buffers(pipe, PIPE_SHADER_FRAGMENT, 0, num_fsb, fsb, fsb_mask);
 
    /* every sampled texture the shader declares, and a sampler for it */
    unsigned num_tex = 0;
