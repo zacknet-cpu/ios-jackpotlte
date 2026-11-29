@@ -2584,11 +2584,74 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+static bool offset_phi_class(enum air_ptr_class k);
+
+/* 11-29: POINTER ARITHMETIC THROUGH INTEGERS (MPSImage Dilate/ErodeFilter4:
+ * ptrtoint, add, inttoptr). A resource's "address" here is its byte offset, from a
+ * base of 0: buffers are at least 16-byte aligned, so the alignment arithmetic such
+ * code does gives the same answer. inttoptr maps an integer back onto the ONE
+ * resolution it was computed from -- found by walking its integer arithmetic back to
+ * ptrtoint results; none or two different ones refuse. */
+static void
+addr_roots(struct air_ctx *c, nir_def *d, unsigned depth, struct air_val **root, bool *ambiguous)
+{
+   struct hash_entry *e = _mesa_hash_table_search(c->ptr_addrs, d);
+   if (e) {
+      struct air_val *r = e->data;
+      if (*root && !(r->ptr.class == (*root)->ptr.class && r->ptr.binding == (*root)->ptr.binding &&
+                     r->ptr.is_image == (*root)->ptr.is_image))
+         *ambiguous = true;
+      if (!*root)
+         *root = r;
+      return;
+   }
+   if (depth > 12 || d->parent_instr->type != nir_instr_type_alu)
+      return;
+   nir_alu_instr *a = nir_instr_as_alu(d->parent_instr);
+   switch (a->op) {
+   case nir_op_iadd: case nir_op_isub: case nir_op_iand: case nir_op_ior: case nir_op_ixor:
+   case nir_op_u2u32: case nir_op_u2u64: case nir_op_i2i32: case nir_op_i2i64: case nir_op_mov:
+      for (unsigned i = 0; i < nir_op_infos[a->op].num_inputs; i++)
+         addr_roots(c, a->src[i].src.ssa, depth + 1, root, ambiguous);
+      return;
+   default:
+      return;
+   }
+}
+
 static bool
 translate_cast(struct air_ctx *c, const struct air_inst *in)
 {
    const struct air_type *dt = in->base.type;
    const struct air_type *st = in->operands[0]->type;
+
+   if (in->sub == AIR_CAST_PTRTOINT) {
+      struct air_val *v = air_get(c, in->operands[0]);
+      if (v && v->kind == AIR_VAL_PTR && offset_phi_class(v->ptr.class)) {
+         nir_def *off = v->ptr.offset ? v->ptr.offset : nir_imm_int(&c->b, 0);
+         nir_def *addr = nir_u2uN(&c->b, off, air_nir_bit_size(c, dt));
+         _mesa_hash_table_insert(c->ptr_addrs, addr, v);
+         air_set(c, &in->base, air_val_ssa(c, addr));
+         return true;
+      }
+   }
+   if (in->sub == AIR_CAST_INTTOPTR && dt->kind == AIR_TYPE_POINTER) {
+      nir_def *x = air_get_ssa(c, in->operands[0]);
+      if (!x)
+         return false;
+      struct air_val *root = NULL;
+      bool ambiguous = false;
+      addr_roots(c, x, 0, &root, &ambiguous);
+      if (!root || ambiguous)
+         return air_error(c, "instruction: an integer turned into a pointer that %s",
+                          ambiguous ? "mixes two resources' addresses"
+                                    : "no ptrtoint of this function gave");
+      struct air_ptr p = root->ptr;
+      p.pointee = dt->elem;
+      p.offset = nir_u2u32(&c->b, x);
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
 
    if (in->sub == AIR_CAST_BITCAST && dt->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, in->operands[0]);
@@ -4682,6 +4745,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
 
    c.values = _mesa_pointer_hash_table_create(ctx);
    c.ptr_slots = _mesa_pointer_hash_table_create(ctx);
+   c.ptr_addrs = _mesa_pointer_hash_table_create(ctx);
    c.globals = _mesa_pointer_hash_table_create(ctx);
    c.blocks = _mesa_pointer_hash_table_create(ctx);
    c.phi_cursors = _mesa_pointer_hash_table_create(ctx);

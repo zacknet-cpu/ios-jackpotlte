@@ -130,6 +130,8 @@ struct air_ctx {
     * offset (key offset+1): translation-time store-to-load forwarding, see
     * ptr_slot_store / ptr_slot_load in air_to_nir.c */
    struct hash_table *ptr_slots;
+   /* 11-29: integers made by ptrtoint, to the resolution they came from */
+   struct hash_table *ptr_addrs;
    /* air_block * -> nir_block * */
    struct hash_table *blocks;
    /* a cursor in each block, before its terminator, where phi stores go */
