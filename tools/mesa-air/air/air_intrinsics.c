@@ -1589,6 +1589,41 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
    if (!is_float)
       coord = nir_u2u32(&c->b, coord);
 
+   /* 11-29 (ARKitCore's cubemap kernels): read / write on a cube texture take a uint2
+    * coordinate and the FACE as its own argument (texturecube<T>::read(uint2, uint face, uint
+    * lod)); a cube array takes the face, then the array index. NIR's cube image coordinate is
+    * (x, y, face) and a cube array's third component is array * 6 + face. */
+   if (t->dim == GLSL_SAMPLER_DIM_CUBE && !is_float && coord->num_components == 2 &&
+       (!strcmp(t->op, "read") || !strcmp(t->op, "write"))) {
+      if (in->num_operands <= *arg) {
+         air_error(c, "intrinsic: air.%s without the face its signature has", n->part[0]);
+         return NULL;
+      }
+      nir_def *face = air_get_ssa(c, in->operands[(*arg)++]);
+      if (!face)
+         return NULL;
+      face = nir_u2u32(&c->b, nir_channel(&c->b, face, 0));
+      if (t->is_array) {
+         if (in->num_operands <= *arg) {
+            air_error(c, "intrinsic: air.%s without the array index its signature has",
+                      n->part[0]);
+            return NULL;
+         }
+         nir_def *layer = air_get_ssa(c, in->operands[(*arg)++]);
+         if (!layer)
+            return NULL;
+         face = nir_iadd(&c->b, nir_imul_imm(&c->b, nir_u2u32(&c->b, nir_channel(&c->b, layer, 0)), 6),
+                         face);
+      }
+      coord = nir_vec3(&c->b, nir_channel(&c->b, coord, 0), nir_channel(&c->b, coord, 1), face);
+      if (coord->num_components != ncoord) {
+         air_error(c, "intrinsic: air.%s with a cube coordinate of %u components, wanting %u",
+                   n->part[0], coord->num_components, ncoord);
+         return NULL;
+      }
+      return coord;
+   }
+
    if (t->is_array) {
       if (in->num_operands <= *arg) {
          air_error(c, "intrinsic: air.%s without the array index its signature has",

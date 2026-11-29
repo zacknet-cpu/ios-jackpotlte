@@ -1337,16 +1337,22 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
    struct pipe_resource *imgs[MAX_IMG] = { 0 };
    struct pipe_image_view ivs[MAX_IMG] = { 0 };
    for (unsigned i = 0; i < num_img; i++) {
-      if (idim[i] != GLSL_SAMPLER_DIM_2D && idim[i] != GLSL_SAMPLER_DIM_3D) {
+      if (idim[i] != GLSL_SAMPLER_DIM_2D && idim[i] != GLSL_SAMPLER_DIM_3D &&
+          idim[i] != GLSL_SAMPLER_DIM_CUBE) {
          fprintf(stderr, "air_run: %s uses an image of a kind this harness does not bind "
                          "(dim %u at %u)\n", name, idim[i], i);
          return 1;
       }
-      unsigned depth = idim[i] == GLSL_SAMPLER_DIM_3D ? TEX_SIZE : 1;
+      /* 11-29: a cube is six faces of TEX_SIZE x TEX_SIZE (ARKitCore's cubemap kernels); the
+       * face is the third coordinate, as the frontend now builds it */
+      bool cube = idim[i] == GLSL_SAMPLER_DIM_CUBE;
+      unsigned depth = idim[i] == GLSL_SAMPLER_DIM_3D ? TEX_SIZE : cube ? 6 : 1;
       struct pipe_resource itempl = {
-         .target = idim[i] == GLSL_SAMPLER_DIM_3D ? PIPE_TEXTURE_3D : PIPE_TEXTURE_2D,
+         .target = cube ? PIPE_TEXTURE_CUBE
+                        : idim[i] == GLSL_SAMPLER_DIM_3D ? PIPE_TEXTURE_3D : PIPE_TEXTURE_2D,
          .format = ifmt[i],
-         .width0 = TEX_SIZE, .height0 = TEX_SIZE, .depth0 = depth, .array_size = 1,
+         .width0 = TEX_SIZE, .height0 = TEX_SIZE, .depth0 = cube ? 1 : depth,
+         .array_size = cube ? 6 : 1,
          .bind = PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW,
       };
       imgs[i] = screen->resource_create(screen, &itempl);
@@ -1355,8 +1361,8 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
                  util_format_short_name(ifmt[i]));
          return 1;
       }
-      float texels[TEX_SIZE * TEX_SIZE * TEX_SIZE * 4];
-      int32_t itexels[TEX_SIZE * TEX_SIZE * TEX_SIZE * 4];
+      float texels[TEX_SIZE * TEX_SIZE * 8 * 4];      /* 3D (TEX_SIZE deep) or a cube (6) */
+      int32_t itexels[TEX_SIZE * TEX_SIZE * 8 * 4];
       for (unsigned z = 0; z < depth; z++)
          for (unsigned y = 0; y < TEX_SIZE; y++)
             for (unsigned x = 0; x < TEX_SIZE; x++) {
@@ -1403,16 +1409,22 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
    for (unsigned i = 0; i < num_tex; i++) {
       if (!tex_used[i])
          continue;
-      if (tdim[i] != GLSL_SAMPLER_DIM_2D && tdim[i] != GLSL_SAMPLER_DIM_3D) {
+      if (tdim[i] != GLSL_SAMPLER_DIM_2D && tdim[i] != GLSL_SAMPLER_DIM_3D &&
+          tdim[i] != GLSL_SAMPLER_DIM_CUBE) {
          fprintf(stderr, "air_run: %s fetches a texture of a kind this harness does not "
                          "bind (dim %u at %u)\n", name, tdim[i], i);
          return 1;
       }
-      unsigned depth = tdim[i] == GLSL_SAMPLER_DIM_3D ? TEX_SIZE : 1;
+      /* 11-29: a cube is six faces of TEX_SIZE x TEX_SIZE (ARKitCore's cubemap kernels); the
+       * face is the third coordinate, as the frontend now builds it */
+      bool cube = tdim[i] == GLSL_SAMPLER_DIM_CUBE;
+      unsigned depth = tdim[i] == GLSL_SAMPLER_DIM_3D ? TEX_SIZE : cube ? 6 : 1;
       struct pipe_resource ttempl = {
-         .target = tdim[i] == GLSL_SAMPLER_DIM_3D ? PIPE_TEXTURE_3D : PIPE_TEXTURE_2D,
+         .target = cube ? PIPE_TEXTURE_CUBE
+                        : tdim[i] == GLSL_SAMPLER_DIM_3D ? PIPE_TEXTURE_3D : PIPE_TEXTURE_2D,
          .format = tfmt[i],
-         .width0 = TEX_SIZE, .height0 = TEX_SIZE, .depth0 = depth, .array_size = 1,
+         .width0 = TEX_SIZE, .height0 = TEX_SIZE, .depth0 = cube ? 1 : depth,
+         .array_size = cube ? 6 : 1,
          .bind = PIPE_BIND_SAMPLER_VIEW,
       };
       texes[i] = screen->resource_create(screen, &ttempl);
@@ -1421,8 +1433,8 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
                  util_format_short_name(tfmt[i]));
          return 1;
       }
-      float texels[TEX_SIZE * TEX_SIZE * TEX_SIZE * 4];
-      int32_t itexels[TEX_SIZE * TEX_SIZE * TEX_SIZE * 4];
+      float texels[TEX_SIZE * TEX_SIZE * 8 * 4];      /* 3D (TEX_SIZE deep) or a cube (6) */
+      int32_t itexels[TEX_SIZE * TEX_SIZE * 8 * 4];
       for (unsigned z = 0; z < depth; z++)
          for (unsigned y = 0; y < TEX_SIZE; y++)
             for (unsigned x = 0; x < TEX_SIZE; x++) {
