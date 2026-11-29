@@ -1889,6 +1889,20 @@ main(int argc, char **argv)
       return 1;
    }
 
+   /* As libredwoodair's retype_integer_outputs (air_metal.c): Metal writes an integer output's
+    * BITS into an integer attachment, the Mali's blend unit converts from the output's type
+    * and saturates, so an int4 >= 2^31 into RGBA32UI came back 0 (11-29 AppleMetalGLRenderer
+    * batch: clearFragment02 vs 03, the same code, only the values' top bit differs). Integer
+    * outputs take the attachment's signedness here too. */
+   nir_foreach_shader_out_variable(var, fs) {
+      if (var->data.location < FRAG_RESULT_DATA0 || !glsl_type_is_vector_or_scalar(var->type))
+         continue;
+      enum glsl_base_type ob = glsl_get_base_type(var->type);
+      if (util_format_is_pure_uint(rt_format) && ob == GLSL_TYPE_INT)
+         var->type = glsl_vector_type(GLSL_TYPE_UINT, glsl_get_vector_elements(var->type));
+      else if (util_format_is_pure_sint(rt_format) && ob == GLSL_TYPE_UINT)
+         var->type = glsl_vector_type(GLSL_TYPE_INT, glsl_get_vector_elements(var->type));
+   }
    finalize_for_gallium(fs, screen);
 
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
@@ -2282,6 +2296,31 @@ main(int argc, char **argv)
          printf("  %u\n", ((uint32_t *)pix)[c]);
    }
    pipe->texture_unmap(pipe, xfer);
+
+   /* AIR_RUN_ALL_RT=1: pixel (0,0) of EVERY render target (11-29: clearFragment50 writes
+    * colour 2 and 3, whose driver_locations are 0 and 1, and render target 2 came back 0 on
+    * the Mali: this says where the writes landed) */
+   {
+      const char *e = getenv("AIR_RUN_ALL_RT");
+      for (unsigned i = 0; e && *e && *e != '0' && i < num_rt; i++) {
+         struct pipe_transfer *x2;
+         void *p2 = pipe->texture_map(pipe, fb.cbufs[i]->texture, 0, PIPE_MAP_READ,
+                                      &(struct pipe_box){ .width = 1, .height = 1, .depth = 1 }, &x2);
+         if (!p2)
+            continue;
+         printf("air_run: render target %u pixel (0,0):", i);
+         for (unsigned c = 0; c < 4; c++) {
+            if (rt_is_half)
+               printf(" %.9g", (double)_mesa_half_to_float(((uint16_t *)p2)[c]));
+            else if (rt_is_float)
+               printf(" %.9g", (double)((float *)p2)[c]);
+            else
+               printf(" %u", ((uint32_t *)p2)[c]);
+         }
+         printf("\n");
+         pipe->texture_unmap(pipe, x2);
+      }
+   }
 
    printf("air_run: drew %ux%u into %s, %u render target%s\n",
           WIDTH, HEIGHT, util_format_short_name(rt_format), num_rt,
