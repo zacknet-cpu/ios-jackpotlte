@@ -1,0 +1,19 @@
+JackpotlteMetal: the device's name says Mali-G71 MP2 on this phone (product 0x6000), not Jesvi's Mali-G77 MP11.
+
+Seen on 11-29 in P13 phase 3 (a8mtl): MTLCreateSystemDefaultDevice -> "Mali-G77 MP11 (product 0x6000, Redwood)".
+The name also feeds -targetDeviceInfo (pipelines.<name without spaces>).
+
+--- a/redwoodmetal.m	2026-11-28 22:36:50.027595342 -0500
++++ b/redwoodmetal.m	2026-11-28 22:36:50.047492243 -0500
+@@ -4574,6 +4574,11 @@
+ 	uint64_t chip = 0;
+ 
+ 	if (gpu_is_mali && gpu_param(_gpu, 0x03, &chip)) {
++		/* 0004: the Galaxy A8 2018's Mali-G71 MP2 answers product 0x6000 (11-29, phase 3);
++		 * Jesvi's Exynos 990 has a Mali-G77 MP11 */
++		if ((chip & 0xffffu) == 0x6000u)
++			return [NSString stringWithFormat:@"Mali-G71 MP2 (product %#x, Redwood)",
++					 (unsigned)(chip & 0xffffffffu)];
+ 		return [NSString stringWithFormat:@"Mali-G77 MP11 (product %#x, Redwood)",
+ 				 (unsigned)(chip & 0xffffffffu)];
+ 	}
