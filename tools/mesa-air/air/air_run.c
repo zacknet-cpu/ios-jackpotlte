@@ -1955,8 +1955,13 @@ main(int argc, char **argv)
       .translate = { WIDTH / 2.0f, HEIGHT / 2.0f, 0.0f },
    });
 
+   /* max_rt: panfrost sizes its blend state by max_rt + 1 and turns blending OFF for every
+    * render target past it, so with the default 0 a shader's writes to colour 1-3 were dropped
+    * on the Mali (11-29: clearFragment50 wrote colour 2/3, every target read back 0; softpipe
+    * ignores it). rt[0] applies to all (independent_blend_enable is false). */
    void *blend = pipe->create_blend_state(pipe, &(struct pipe_blend_state){
       .rt[0].colormask = PIPE_MASK_RGBA,
+      .max_rt = num_rt ? num_rt - 1 : 0,
    });
    pipe->bind_blend_state(pipe, blend);
    void *dsa = pipe->create_depth_stencil_alpha_state(pipe,
