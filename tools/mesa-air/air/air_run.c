@@ -501,9 +501,99 @@ static const char *selftest;
 static bool finish_or_say_why(struct pipe_screen *screen, struct pipe_context *pipe,
                               const char *what);
 
+static nir_shader *quad_vertex_shader(const nir_shader_compiler_options *options,
+                                      unsigned num_varyings, nir_shader *fs);
+static void finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen);
+
+/* --selftest frag: the same primitives in a FRAGMENT shader over a 4x4 r32g32b32a32_uint target
+ * (the G71's CLPER_OLD returned 0 in every compute test; Mesa only uses it for fragment
+ * derivatives). Per pixel: R lane, G ballot(true), B read_invocation(px, 0), A read_invocation(px, 1),
+ * px = x + 4 y from the fragment position. */
+static int
+run_selftest_frag(struct pipe_screen *screen)
+{
+   const nir_shader_compiler_options *fopts =
+      screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, fopts, "air_run_selftest_fs");
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_uvec4_type(), "c");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_def *pos = nir_f2u32(&b, nir_load_frag_coord(&b));
+   nir_def *px = nir_iadd(&b, nir_channel(&b, pos, 0), nir_imul_imm(&b, nir_channel(&b, pos, 1), 4));
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *v = nir_vec4(&b, lane, nir_ballot(&b, 1, 32, nir_imm_true(&b)),
+                         nir_read_invocation(&b, px, nir_imm_int(&b, 0)),
+                         nir_read_invocation(&b, px, nir_imm_int(&b, 1)));
+   nir_store_var(&b, out, v, 0xf);
+   b.shader->num_outputs = 1;
+   nir_shader *fs = b.shader;
+   finalize_for_gallium(fs, screen);
+
+   struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R32G32B32A32_UINT,
+      .width0 = 4, .height0 = 4, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *rt = screen->resource_create(screen, &templ);
+   struct pipe_framebuffer_state fb = { .width = 4, .height = 4, .nr_cbufs = 1 };
+   fb.cbufs[0] = pipe->create_surface(pipe, rt, &(struct pipe_surface){ .format = templ.format });
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){
+      .scale = { 2.0f, -2.0f, 1.0f }, .translate = { 2.0f, 2.0f, 0.0f } });
+   pipe->bind_blend_state(pipe, pipe->create_blend_state(pipe, &(struct pipe_blend_state){
+      .rt[0].colormask = PIPE_MASK_RGBA }));
+   pipe->bind_depth_stencil_alpha_state(pipe, pipe->create_depth_stencil_alpha_state(pipe,
+      &(struct pipe_depth_stencil_alpha_state){ 0 }));
+   pipe->bind_rasterizer_state(pipe, pipe->create_rasterizer_state(pipe, &(struct pipe_rasterizer_state){
+      .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+      .depth_clip_near = 1, .depth_clip_far = 1 }));
+   static const float verts[] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1 };
+   struct pipe_resource *vbuf = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER,
+                                                   PIPE_USAGE_DEFAULT, sizeof(verts));
+   pipe_buffer_write(pipe, vbuf, 0, sizeof(verts), verts);
+   pipe->set_vertex_buffers(pipe, 1, &(struct pipe_vertex_buffer){ .buffer.resource = vbuf });
+   pipe->bind_vertex_elements_state(pipe, pipe->create_vertex_elements_state(pipe, 1,
+      &(struct pipe_vertex_element){ .src_offset = 0, .src_stride = 16, .vertex_buffer_index = 0,
+                                     .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT }));
+   const nir_shader_compiler_options *vopts =
+      screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_VERTEX);
+   nir_shader *vs = quad_vertex_shader(vopts, 0, NULL);
+   finalize_for_gallium(vs, screen);
+   pipe->bind_vs_state(pipe, pipe->create_vs_state(pipe, &(struct pipe_shader_state){
+      .type = PIPE_SHADER_IR_NIR, .ir.nir = vs }));
+   pipe->bind_fs_state(pipe, pipe->create_fs_state(pipe, &(struct pipe_shader_state){
+      .type = PIPE_SHADER_IR_NIR, .ir.nir = fs }));
+   union pipe_color_union clear = { .ui = { 0xaaaaaaaau, 0xaaaaaaaau, 0xaaaaaaaau, 0xaaaaaaaau } };
+   pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &clear, 0.0, 0);
+   pipe->draw_vbo(pipe, &(struct pipe_draw_info){ .mode = MESA_PRIM_TRIANGLE_STRIP,
+                                                  .index_bounds_valid = true, .max_index = 3,
+                                                  .instance_count = 1 },
+                  0, NULL, &(struct pipe_draw_start_count_bias){ .start = 0, .count = 4 }, 1);
+   finish_or_say_why(screen, pipe, "selftest frag");
+   struct pipe_transfer *xfer;
+   uint32_t *p = pipe->texture_map(pipe, rt, 0, PIPE_MAP_READ,
+                                   &(struct pipe_box){ .width = 4, .height = 4, .depth = 1 }, &xfer);
+   if (!p) {
+      fprintf(stderr, "air_run: selftest frag: no read-back\n");
+      return 1;
+   }
+   printf("air_run: selftest frag on %s, per pixel: lane ballot(true) read_inv(px,0) read_inv(px,1)\n",
+          screen->get_name(screen));
+   for (unsigned y = 0; y < 4; y++)
+      for (unsigned x = 0; x < 4; x++) {
+         uint32_t *q = p + y * (xfer->stride / 4) + x * 4;
+         printf("  px%02u (%u,%u): %10u %10u %10u %10u\n", x + 4 * y, x, y, q[0], q[1], q[2], q[3]);
+      }
+   pipe->texture_unmap(pipe, xfer);
+   pipe->destroy(pipe);
+   return 0;
+}
+
 static int
 run_selftest(struct pipe_screen *screen)
 {
+   if (!strcmp(selftest, "frag"))
+      return run_selftest_frag(screen);
    const nir_shader_compiler_options *opts =
       screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_COMPUTE);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, opts, "air_run_selftest");
