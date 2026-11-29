@@ -1,0 +1,48 @@
+# 0249 (P12b): a8ssp=3 = a8ssp=1 a8ssp_usi=1 a8ssp_reset=1 (USI2 SPI mode, MCU reset pulse, driver) in 8
+# characters, for the everyday boot-args (args-0229 is 597 of 607). The start that worked on 11-29 try 29.
+
+diff --git a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
+index 8aa32b7..5e7828a 100644
+--- a/bsd/dev/jackpotlte_ssp.c
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -253,6 +253,7 @@ wait_int2(uint32_t level)
+ }
+ 
+ static unsigned ssp_hs_logged;          /* 0248 */
++static bool ssp_full;                   /* 0249: a8ssp=3 */
+ static volatile bool ssp_reinit;        /* 0248: the MCU sent RESET: run ssp_start again */
+ 
+ static bool
+@@ -562,6 +563,9 @@ ssp_thread(void *arg, wait_result_t w)
+ 		uint32_t reset = 0;
+ 
+ 		(void)PE_parse_boot_argn("a8ssp_reset", &reset, sizeof(reset));
++		if (ssp_full) {
++			reset = 1;      /* 0249 */
++		}
+ 		if (reset == 1) {
+ 			printf("JACKPOTLTE SSP: a8ssp_reset=1: pulsing rst\n");
+ 			gpio_set(ssp.top, GPG3_OFF, PIN_RST, 0);
+@@ -578,6 +582,9 @@ ssp_thread(void *arg, wait_result_t w)
+ 		 * 0x13980000 is a UART, not SPI. The vendor driver writes 0x4 (SPI; jackpotlte DT
+ 		 * usi_mode = "spi"). Only with a8ssp_usi=1 (a new SoC config write: the user decides). */
+ 		(void)PE_parse_boot_argn("a8ssp_usi", &usi, sizeof(usi));
++		if (ssp_full) {
++			usi = 1;        /* 0249 */
++		}
+ 		if (usi == 1 && prd(ssp.usi, 0x008, &v, &esr)) {
+ 			wr(ssp.usi, 0x008, 0x4u);
+ 			(void)prd(ssp.usi, 0x008, &v, &esr);
+@@ -780,6 +787,12 @@ a8_ssp_init(void)
+ 	thread_t th;
+ 
+ 	(void)PE_parse_boot_argn("a8ssp", &on, sizeof(on));
++	/* 0249: a8ssp=3 = a8ssp=1 a8ssp_usi=1 a8ssp_reset=1 in 8 characters (the everyday
++	 * boot-args are near the 607-character limit): the start that worked on 11-29 try 29 */
++	if (on == 3) {
++		ssp_full = true;
++		on = 1;
++	}
+ 	if (on != 1 && on != 2) {
+ 		printf("JACKPOTLTE SSP: off (a8ssp=1 starts the sensor hub driver, 2 maps for ssp dump)\n");
+ 		return;
