@@ -1,0 +1,23 @@
+panfrost/bifrost (Redwood): CLPER_OLD's lane (source 1) always from a register on the Mali-G71.
+
+air_run --selftest subgroup on the phone (11-29): with constant lanes CLPER_OLD returned 0 in every lane (ballot 0,
+read_invocation 0), so elect never fired and NIR's shuffle loops never ended. Mesa's derivative path always passes a
+register lane. AIR_BI_CLPER_LANE_FAU=1 restores the old behaviour for comparison.
+
+diff -ru a/src/panfrost/compiler/bifrost/bi_schedule.c b/src/panfrost/compiler/bifrost/bi_schedule.c
+--- a/src/panfrost/compiler/bifrost/bi_schedule.c	2026-11-29 10:13:15.224820977 -0500
++++ b/src/panfrost/compiler/bifrost/bi_schedule.c	2026-11-29 10:13:15.233315583 -0500
+@@ -2013,6 +2013,13 @@
+    if ((ins->op == BI_OPCODE_CLPER_I32 || ins->op == BI_OPCODE_CLPER_OLD_I32) && s == 0)
+       return (src.type != BI_INDEX_CONSTANT) && (src.type != BI_INDEX_FAU);
+ 
++   /* Redwood: on the Mali-G71, CLPER_OLD with its lane (source 1) from a constant or FAU word
++    * returns 0 in every lane -- measured 11-29 with air_run --selftest subgroup: ballot(true) 0,
++    * read_invocation(x, 0) 0 everywhere, while lane_id read right. Mesa's own CLPER_OLD uses
++    * (derivatives) always compute the lane into a register; do the same here. */
++   if (ins->op == BI_OPCODE_CLPER_OLD_I32 && s == 1 && getenv("AIR_BI_CLPER_LANE_FAU") == NULL)
++      return (src.type != BI_INDEX_CONSTANT) && (src.type != BI_INDEX_FAU);
++
+    /* Redwood diagnostic (AIR_BI_LANEID_MOV=1, see bifrost_compile.c): lane/warp/core id
+     * FAU values only through MOV.i32 */
+    if (src.type == BI_INDEX_FAU && !(src.value & BIR_FAU_UNIFORM) &&
