@@ -1903,6 +1903,7 @@ main(int argc, char **argv)
       else if (util_format_is_pure_sint(rt_format) && ob == GLSL_TYPE_UINT)
          var->type = glsl_vector_type(GLSL_TYPE_INT, glsl_get_vector_elements(var->type));
    }
+   nir_fixup_deref_types(fs);   /* the derefs of a retyped output carry the old type (NIR validation) */
    finalize_for_gallium(fs, screen);
 
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);

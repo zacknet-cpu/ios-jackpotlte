@@ -6162,6 +6162,9 @@ retype_integer_outputs(nir_shader *nir, const unsigned *color_format, unsigned c
       else if (util_format_is_pure_sint(pf->pipe) && base == GLSL_TYPE_UINT)
          var->type = glsl_vector_type(GLSL_TYPE_INT, glsl_get_vector_elements(t));
    }
+   /* 11-29: a retyped output's derefs keep the old type and NIR validation (on in this
+    * debugoptimized build) aborts at the next pass -- seen in air_run's copy of this */
+   nir_fixup_deref_types(nir);
 }
 
 /*
