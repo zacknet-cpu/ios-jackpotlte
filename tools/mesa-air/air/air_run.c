@@ -1582,6 +1582,34 @@ main(int argc, char **argv)
    /* the shader */
    struct air_constant_value *fc;
    unsigned num_fc = air_module_function_constants(ctx, bitcode, bitcode_size, &fc);
+   /* AIR_RUN_FC=INDEX=VALUE[,INDEX=VALUE...]: the values a Metal pipeline would give its
+    * function constants (default 0 for each). 11-29: AV1SW BlitLumaKernel_Uint shifts its
+    * texel by kBitDepth == 8 ? 0 : 16 - kBitDepth (function constant 1), so with the default
+    * 0 it shifts by 16 and a 16-bit result is 0 -- the zeros the Mali-G71 wrote were right. */
+   {
+      const char *e = getenv("AIR_RUN_FC");
+      while (e && *e) {
+         unsigned idx;
+         unsigned long long val;
+         int used = 0;
+         if (sscanf(e, "%u=%lli%n", &idx, &val, &used) != 2 || used <= 0)
+            break;
+         bool found = false;
+         for (unsigned k = 0; k < num_fc; k++)
+            if (fc[k].index == idx) {
+               fc[k].bits = (uint64_t)val;
+               fc[k].undefined = false;
+               found = true;
+               printf("air_run: function constant %u (%s) = %llu (AIR_RUN_FC)\n", idx,
+                      fc[k].name ? fc[k].name : "?", val);
+            }
+         if (!found)
+            printf("air_run: AIR_RUN_FC: this shader has no function constant %u\n", idx);
+         e += used;
+         if (*e == ',')
+            e++;
+      }
+   }
    /* A kernel's [[stage_in]] needs the pipeline's stage-input descriptor, which
     * Metal gives at pipeline creation and air_run has no API for. This one is
     * representative, for measuring that such kernels compile: attribute n is read
