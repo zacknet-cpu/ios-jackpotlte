@@ -1,0 +1,240 @@
+# 0250 (P4 step C1, research/p4-wifi-connect.md): console 'wlan connect SSID' / 'wlan disconnect': MLME-CONNECT.req
+# (open system, SSID IE) to an OPEN network from the last scan (privacy bit / RSN / WPA element = refused), then
+# CONNECT.res and CONNECTED.res as the vendor driver; DISCONNECT.req reason 3. TRANSMITS, console only, only on a
+# Wi-Fi boot (a8wifi=1 a8wlanstep=6); nothing runs at boot. No data path yet (C2). Scan rows keep the SSID bytes.
+
+diff --git a/bsd/dev/a5xelte_wlan.c b/bsd/dev/a5xelte_wlan.c
+index ad4852d..d8fd7ea 100644
+--- a/bsd/dev/a5xelte_wlan.c
++++ b/bsd/dev/a5xelte_wlan.c
+@@ -297,6 +297,17 @@ a5wlan_report(const char *what, uint32_t waited)
+ #define SIG_ADD_SCAN_CFM        0x2105u
+ #define SIG_SCAN_IND            0x2300u
+ #define SIG_SCAN_DONE_IND       0x2301u
++/* 0250 (P4 C1): connect to an OPEN network from the console (vendor mlme.c slsi_mlme_connect,
++ * slsi_mlme_connect_resp, slsi_mlme_connected_resp, slsi_mlme_disconnect; fapi.h) */
++#define SIG_CONNECT_REQ         0x200bu
++#define SIG_CONNECT_CFM         0x210bu
++#define SIG_CONNECT_IND         0x2303u
++#define SIG_CONNECT_RES         0x2200u
++#define SIG_CONNECTED_IND       0x2304u
++#define SIG_CONNECTED_RES       0x2201u
++#define SIG_DISCONNECT_REQ      0x200eu
++#define SIG_DISCONNECT_CFM      0x210eu
++#define SIG_DISCONNECTED_IND    0x2309u
+ #define A5WLAN_VIF              a5w5_vif()     /* 0246: 1, or boot-arg a8wlanvif=0..15 */
+ #define A5WLAN_SCAN_ID          0x0100u         /* (vif << 8) | SLSI_SCAN_HW_ID */
+ #define A5WLAN_NETS             40u
+@@ -315,7 +326,13 @@ static struct {
+ 		uint16_t mhz;
+ 		int16_t  rssi;
+ 		char     ssid[33];
++		uint8_t  raw[32], raw_len;      /* 0250: the SSID's bytes, for MLME-CONNECT */
++		bool     secured;               /* 0250: privacy bit or an RSN / WPA element */
+ 	} net[A5WLAN_NETS];
++	int      conn_cfm, conn_ind, disc_cfm;  /* 0250: result codes, -1 = none yet */
++	int      peer;                          /* 0250: CONNECTED.ind peer_index, -1 = none */
++	int      disc_reason;                   /* 0250: DISCONNECTED.ind reason, -1 = none */
++	int      conn_net;                      /* 0250: the net[] connected to, -1 = none */
+ 	uint8_t  data[2048];
+ } a5w5;
+ 
+@@ -407,6 +424,16 @@ a5w5_signal(uint16_t id, uint32_t m, const uint8_t *data, uint32_t data_len)
+ 		a5w5.scan_cfm = rb16(sig + 12);
+ 	} else if (id == SIG_SCAN_DONE_IND) {
+ 		a5w5.scan_done = true;
++	} else if (id == SIG_CONNECT_CFM) {
++		a5w5.conn_cfm = rb16(sig + 12);         /* vif 10, result 12 */
++	} else if (id == SIG_CONNECT_IND) {
++		a5w5.conn_ind = rb16(sig + 12);
++	} else if (id == SIG_CONNECTED_IND) {
++		a5w5.peer = rb16(sig + 12);             /* vif 10, peer_index 12 */
++	} else if (id == SIG_DISCONNECT_CFM) {
++		a5w5.disc_cfm = rb16(sig + 18);         /* vif 10, peer 12..17, result 18 */
++	} else if (id == SIG_DISCONNECTED_IND) {
++		a5w5.disc_reason = rb16(sig + 18);      /* vif 10, peer 12..17, reason 18 */
+ 	} else if (id == SIG_SCAN_IND) {
+ 		uint32_t n;
+ 
+@@ -424,8 +451,19 @@ a5w5_signal(uint16_t id, uint32_t m, const uint8_t *data, uint32_t data_len)
+ 			a5w5.nets++;
+ 			memcpy(a5w5.net[n].bssid, data + 16, 6);
+ 			a5w5.net[n].ssid[0] = 0;
++			a5w5.net[n].raw_len = 0;
++			/* capability information at 34: bit 4 = privacy */
++			a5w5.net[n].secured = (data[34] & 0x10) != 0;
++			for (uint32_t e = 36; e + 2 <= data_len && e + 2u + data[e + 1] <= data_len; e += 2u + data[e + 1]) {
++				if (data[e] == 0x30 || (data[e] == 0xdd && data[e + 1] >= 4 && data[e + 2] == 0x00 &&
++				    data[e + 3] == 0x50 && data[e + 4] == 0xf2 && data[e + 5] == 0x01)) {
++					a5w5.net[n].secured = true;     /* RSN, or Microsoft WPA */
++				}
++			}
+ 			for (uint32_t e = 36; e + 2 <= data_len && e + 2u + data[e + 1] <= data_len; e += 2u + data[e + 1]) {
+ 				if (data[e] == 0) {
++					a5w5.net[n].raw_len = (uint8_t)(data[e + 1] > 32 ? 32 : data[e + 1]);
++					memcpy(a5w5.net[n].raw, data + e + 2, a5w5.net[n].raw_len);
+ 					uint32_t l = data[e + 1] > 32 ? 32 : data[e + 1];
+ 
+ 					for (uint32_t k = 0; k < l; k++) {
+@@ -607,6 +645,8 @@ a5w5_steps(int step)
+ 	uint8_t req[10 + 28] = { 0 };
+ 
+ 	a5w5.vif_cfm = a5w5.scan_cfm = -1;
++	a5w5.conn_cfm = a5w5.conn_ind = a5w5.disc_cfm = a5w5.peer = a5w5.disc_reason = -1;     /* 0250 */
++	a5w5.conn_net = -1;
+ 	a5w5_put16(req, SIG_ADD_VIF_REQ);
+ 	a5w5_put16(req + 4, FAPI_TX_PID);
+ 	a5w5_put16(req + 10, A5WLAN_VIF);
+@@ -637,6 +677,114 @@ a5w5_steps(int step)
+ void a5xelte_wlan_command(const char *args);
+ static volatile bool a5w5_busy;
+ 
++static bool a5w5_conn_cfm_seen(void)  { return a5w5.conn_cfm >= 0; }
++static bool a5w5_conn_ind_seen(void)  { return a5w5.conn_ind >= 0 || a5w5.disc_reason >= 0; }
++static bool a5w5_peer_seen(void)      { return a5w5.peer >= 0 || a5w5.disc_reason >= 0; }
++static bool a5w5_disc_seen(void)      { return a5w5.disc_cfm >= 0; }
++
++/* 0250 (P4 C1): MLME-CONNECT.req to the open network net[n]; then the vendor's CONNECT.res and
++ * CONNECTED.res. THIS TRANSMITS (authentication + association frames). Console only. */
++static void
++a5w5_connect(uint32_t n)
++{
++	uint8_t req[10 + 24] = { 0 }, ie[2 + 32];
++	uint8_t res[10 + 14] = { 0 }, cres[10 + 16] = { 0 };
++
++	a5w5.conn_cfm = a5w5.conn_ind = a5w5.peer = a5w5.disc_reason = -1;
++	a5w5_put16(req, SIG_CONNECT_REQ);
++	a5w5_put16(req + 4, FAPI_TX_PID);
++	a5w5_put16(req + 10, A5WLAN_VIF);
++	memcpy(req + 12, a5w5.net[n].bssid, 6);
++	a5w5_put16(req + 18, 0x0000);                   /* FAPI_AUTHENTICATIONTYPE_OPEN_SYSTEM */
++	a5w5_put16(req + 20, (uint16_t)(2u * a5w5.net[n].mhz));
++	ie[0] = 0x00;
++	ie[1] = a5w5.net[n].raw_len;
++	memcpy(ie + 2, a5w5.net[n].raw, a5w5.net[n].raw_len);
++	printf("A5XELTE WLAN: C1: MLME-CONNECT.req (open) to network %u, %u MHz (TRANSMITS)\n", n, a5w5.net[n].mhz);
++	if (!a5w5_send(req, (uint32_t)sizeof(req), ie, 2u + a5w5.net[n].raw_len)) {
++		printf("A5XELTE WLAN: C1: the request could not be queued\n");
++		return;
++	}
++	a5w5_poll(3000, a5w5_conn_cfm_seen);
++	printf("A5XELTE WLAN: C1: CONNECT.cfm %d\n", a5w5.conn_cfm);
++	if (a5w5.conn_cfm != 0) {
++		return;
++	}
++	a5w5_poll(10000, a5w5_conn_ind_seen);
++	printf("A5XELTE WLAN: C1: CONNECT.ind %d%s\n", a5w5.conn_ind,
++	    a5w5.disc_reason >= 0 ? " (and DISCONNECTED.ind)" : "");
++	if (a5w5.conn_ind != 0) {
++		return;
++	}
++	a5w5_put16(res, SIG_CONNECT_RES);
++	a5w5_put16(res + 4, FAPI_TX_PID);
++	a5w5_put16(res + 10, A5WLAN_VIF);
++	(void)a5w5_send(res, (uint32_t)sizeof(res), NULL, 0);
++	a5w5_poll(5000, a5w5_peer_seen);
++	printf("A5XELTE WLAN: C1: CONNECTED.ind peer %d%s\n", a5w5.peer,
++	    a5w5.disc_reason >= 0 ? " (DISCONNECTED.ind came)" : "");
++	if (a5w5.peer < 0) {
++		return;
++	}
++	a5w5_put16(cres, SIG_CONNECTED_RES);
++	a5w5_put16(cres + 4, FAPI_TX_PID);
++	a5w5_put16(cres + 10, A5WLAN_VIF);
++	a5w5_put16(cres + 12, (uint16_t)a5w5.peer);
++	(void)a5w5_send(cres, (uint32_t)sizeof(cres), NULL, 0);
++	a5w5.conn_net = (int)n;
++	printf("A5XELTE WLAN: C1: associated (no data path yet: C2); 'wlan disconnect' to leave\n");
++}
++
++static void
++a5w5_disconnect(void)
++{
++	uint8_t req[10 + 22] = { 0 };
++
++	if (a5w5.conn_net < 0) {
++		printf("A5XELTE WLAN: C1: not connected\n");
++		return;
++	}
++	a5w5.disc_cfm = -1;
++	a5w5_put16(req, SIG_DISCONNECT_REQ);
++	a5w5_put16(req + 4, FAPI_TX_PID);
++	a5w5_put16(req + 10, A5WLAN_VIF);
++	memcpy(req + 12, a5w5.net[a5w5.conn_net].bssid, 6);
++	a5w5_put16(req + 18, 3);                        /* reason: deauthenticated, leaving */
++	(void)a5w5_send(req, (uint32_t)sizeof(req), NULL, 0);
++	a5w5_poll(3000, a5w5_disc_seen);
++	printf("A5XELTE WLAN: C1: DISCONNECT.cfm %d\n", a5w5.disc_cfm);
++	a5w5.conn_net = -1;
++}
++
++static char a5w5_want[33];
++
++static void
++a5w5_connect_thread(void *param __unused, wait_result_t wr __unused)
++{
++	uint32_t n, len = (uint32_t)strlen(a5w5_want);
++
++	for (n = 0; n < a5w5.nets; n++) {
++		if (a5w5.net[n].raw_len == len && memcmp(a5w5.net[n].raw, a5w5_want, len) == 0) {
++			break;
++		}
++	}
++	if (n == a5w5.nets) {
++		printf("A5XELTE WLAN: C1: no network of that name in the last scan ('wlan scan' first)\n");
++	} else if (a5w5.net[n].secured) {
++		printf("A5XELTE WLAN: C1: that network has a password (privacy / RSN / WPA): refused, open networks only\n");
++	} else {
++		a5w5_connect(n);
++	}
++	a5w5_busy = false;
++}
++
++static void
++a5w5_disconnect_thread(void *param __unused, wait_result_t wr __unused)
++{
++	a5w5_disconnect();
++	a5w5_busy = false;
++}
++
+ static void
+ a5w5_scan_thread(void *param __unused, wait_result_t wr __unused)
+ {
+@@ -652,6 +800,37 @@ a5xelte_wlan_command(const char *args)
+ 	while (*args == ' ') {
+ 		args++;
+ 	}
++	if (strncmp(args, "connect ", 8) == 0 || strncmp(args, "disconnect", 10) == 0) {
++		bool conn = args[0] == 'c';
++
++		if (!a5wlan.start_cfm || a5w5.vif_cfm != 0 || a5w5_busy) {
++			printf("A5XELTE WLAN: %s refused (service %s, VIF %d, busy %d)\n", conn ? "connect" : "disconnect",
++			    a5wlan.start_cfm ? "up" : "down", a5w5.vif_cfm, a5w5_busy);
++			return;
++		}
++		if (conn) {
++			const char *name = args + 8;
++			size_t l = strlen(name);
++
++			while (l && name[l - 1] == ' ') {
++				l--;
++			}
++			if (l == 0 || l > 32) {
++				printf("A5XELTE WLAN: wlan connect SSID (1-32 bytes, an open network from the last scan)\n");
++				return;
++			}
++			memcpy(a5w5_want, name, l);
++			a5w5_want[l] = 0;
++		}
++		a5w5_busy = true;
++		if (kernel_thread_start((thread_continue_t)(conn ? a5w5_connect_thread : a5w5_disconnect_thread), NULL,
++		    &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			a5w5_busy = false;
++		}
++		return;
++	}
+ 	if (strncmp(args, "scan", 4) == 0) {
+ 		if (!a5wlan.start_cfm || a5w5.vif_cfm != 0 || a5w5_busy) {
+ 			printf("A5XELTE WLAN: scan refused (service %s, VIF %d, busy %d)\n",
