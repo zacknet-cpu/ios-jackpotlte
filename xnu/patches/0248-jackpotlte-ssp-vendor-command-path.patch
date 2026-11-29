@@ -1,0 +1,103 @@
+# 0248 (P12b): the SSP command path as the A8's vendor driver (stm_v2 ssp_comm.c, oneui-pie): CMD_SETVALUE /
+# ADD / REMOVE are sent without waiting for an answer (vendor timeout 0); only CMD_GETVALUE waits. An answer no
+# command waits for is its 5-byte header only. Handshake failures are logged as such. The MCU's RESET record
+# runs the start sequence again (vendor refresh_task). After try 28: a8ssp_reset=1 -> 'MCU says RESET', then
+# 0245 waited for an answer to SENSOR_AXIS that the MCU never sends.
+
+diff --git a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
+index 576196c..8aa32b7 100644
+--- a/bsd/dev/jackpotlte_ssp.c
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -252,6 +252,9 @@ wait_int2(uint32_t level)
+ 	return false;
+ }
+ 
++static unsigned ssp_hs_logged;          /* 0248 */
++static volatile bool ssp_reinit;        /* 0248: the MCU sent RESET: run ssp_start again */
++
+ static bool
+ ssp_send(uint8_t cmd, uint8_t type, uint8_t sub, const void *payload, uint32_t len)
+ {
+@@ -274,6 +277,10 @@ ssp_send(uint8_t cmd, uint8_t type, uint8_t sub, const void *payload, uint32_t l
+ 	if (!wait_int2(0)) {
+ 		gpio_set(ssp.top, GPG1_OFF, PIN_APINT, 1);
+ 		ssp.timeouts++;
++		if (ssp_hs_logged++ < 8) {      /* 0248 */
++			printf("JACKPOTLTE SSP: handshake: mcu_int2 never went low after ap_int low (cmd %u type %u sub %u)\n",
++			    cmd, type, sub);
++		}
+ 		return false;
+ 	}
+ 	ok = spi_xfer(buf, NULL, CMD_LEN);
+@@ -281,6 +288,10 @@ ssp_send(uint8_t cmd, uint8_t type, uint8_t sub, const void *payload, uint32_t l
+ 	if (!wait_int2(1)) {
+ 		ssp.timeouts++;
+ 		ok = false;
++		if (ssp_hs_logged++ < 8) {      /* 0248 */
++			printf("JACKPOTLTE SSP: handshake: mcu_int2 stayed low after the frame (cmd %u type %u sub %u)\n",
++			    cmd, type, sub);
++		}
+ 	}
+ 	return ok;
+ }
+@@ -366,7 +377,8 @@ ssp_parse(uint32_t len)
+ 			}
+ 		} else {
+ 			if (ins == 0x07) {
+-				printf("JACKPOTLTE SSP: MCU says RESET (not re-initialised in this draft)\n");
++				printf("JACKPOTLTE SSP: MCU says RESET (0248: start again, as the vendor's refresh_task)\n");
++				ssp_reinit = true;
+ 			}
+ 			ssp.unparsed++;     /* other records: length rules not read yet, stop */
+ 			break;
+@@ -415,10 +427,10 @@ ssp_rx(void)
+ 			ssp.answers++;
+ 		}
+ 	} else {
++		/* 0248: as the vendor's select_irq_msg (stm_v2 ssp_comm.c): an answer no pending
++		 * command waits for is its 5-byte header only; reading a body here could eat the
++		 * start of the next frame */
+ 		ssp.unmatched++;
+-		if (want) {
+-			(void)spi_xfer(NULL, ssp.scratch, want);
+-		}
+ 	}
+ 	return true;
+ }
+@@ -430,6 +442,14 @@ ssp_cmd(uint8_t cmd, uint8_t type, uint8_t sub, const void *payload, uint32_t le
+ {
+ 	uint8_t one;
+ 
++	/* 0248: the vendor sends every CMD_SETVALUE / CMD_ADD / CMD_REMOVE with timeout 0
++	 * (stm_v2 ssp_send_command: msg->done = NULL, never on the pending list): the MCU is
++	 * not asked for an answer. Only CMD_GETVALUE (scan result, version, register read:
++	 * timeout 1000) waits. 0245 waited for SENSOR_AXIS and gave up (11-29 try 28). */
++	if (cmd != CMD_GETVALUE) {
++		pend.active = false;
++		return ssp_send(cmd, type, sub, payload, len) ? 0 : -1;
++	}
+ 	pend.active = false;
+ 	pend.cmd = cmd;
+ 	pend.type = type;
+@@ -475,7 +495,7 @@ ssp_start(void)
+ 
+ 		ssp_le32(v, pos[i][1]);
+ 		if (ssp_cmd(CMD_SETVALUE, pos[i][0], SUB_SENSOR_AXIS, v, 4, NULL, 0) < 0) {
+-			printf("JACKPOTLTE SSP: no answer to SENSOR_AXIS type %u\n", pos[i][0]);
++			printf("JACKPOTLTE SSP: SENSOR_AXIS type %u could not be sent (handshake)\n", pos[i][0]);
+ 			return false;
+ 		}
+ 	}
+@@ -583,6 +603,12 @@ ssp_thread(void *arg, wait_result_t w)
+ 	for (;;) {
+ 		uint32_t r = ssp.req;
+ 
++		if (ssp_reinit && (ssp.state == 3 || ssp.state == 4)) {
++			ssp_reinit = false;
++			ssp_sleep_ms(100);
++			ssp.state = ssp_start() ? 3 : 4;
++			printf("JACKPOTLTE SSP: after the MCU's RESET: %s\n", ssp.state == 3 ? "running" : "no answer");
++		}
+ 		if (r != 0 && ssp.state == 3) {
+ 			ssp_request(r - 1u, ssp.req_type, ssp.req_ms);
+ 		}
