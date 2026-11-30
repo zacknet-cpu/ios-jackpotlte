@@ -662,13 +662,17 @@ run_selftest_frag(struct pipe_screen *screen)
       .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
    };
    struct pipe_resource *rt = screen->resource_create(screen, &templ);
-   struct pipe_framebuffer_state fb = { .width = 4, .height = 4, .nr_cbufs = 1 };
+   /* 11-29: samples = 1 as libredwoodair sets it (AIR_RUN_FB_SAMPLES0=1: the old 0) */
+   struct pipe_framebuffer_state fb = { .width = 4, .height = 4, .nr_cbufs = 1,
+                                        .samples = getenv("AIR_RUN_FB_SAMPLES0") ? 0 : 1 };
    fb.cbufs[0] = pipe->create_surface(pipe, rt, &(struct pipe_surface){ .format = templ.format });
    pipe->set_framebuffer_state(pipe, &fb);
    pipe->set_viewport_states(pipe, 0, 1, &(struct pipe_viewport_state){
       .scale = { 2.0f, -2.0f, 1.0f }, .translate = { 2.0f, 2.0f, 0.0f } });
    pipe->bind_blend_state(pipe, pipe->create_blend_state(pipe, &(struct pipe_blend_state){
       .rt[0].colormask = PIPE_MASK_RGBA }));
+   pipe->set_blend_color(pipe, &(struct pipe_blend_color){ 0 });
+   pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){ 0 });
    pipe->bind_depth_stencil_alpha_state(pipe, pipe->create_depth_stencil_alpha_state(pipe,
       &(struct pipe_depth_stencil_alpha_state){ 0 }));
    /* 11-29: scissor on, box = the target, as libredwoodair draws (air_metal.c): without it the
@@ -2896,8 +2900,12 @@ main(int argc, char **argv)
       .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
    };
    struct pipe_resource *target = NULL;
+   /* 11-29: samples = 1, blend colour and stencil reference set, as libredwoodair draws: on the
+    * Mali every air_run draw covered only pixel (0,0) (AIR_RUN_ALL_PIXELS), a8mtl's all 16.
+    * AIR_RUN_FB_SAMPLES0=1 gives the old samples = 0. */
    struct pipe_framebuffer_state fb = {
       .width = WIDTH, .height = HEIGHT, .nr_cbufs = num_rt,
+      .samples = getenv("AIR_RUN_FB_SAMPLES0") ? 0 : 1,
    };
    for (unsigned i = 0; i < num_rt; i++) {
       struct pipe_resource *res = screen->resource_create(screen, &templ);
@@ -2934,6 +2942,8 @@ main(int argc, char **argv)
       .max_rt = num_rt ? num_rt - 1 : 0,
    });
    pipe->bind_blend_state(pipe, blend);
+   pipe->set_blend_color(pipe, &(struct pipe_blend_color){ 0 });
+   pipe->set_stencil_ref(pipe, (struct pipe_stencil_ref){ 0 });
    void *dsa = pipe->create_depth_stencil_alpha_state(pipe,
       &(struct pipe_depth_stencil_alpha_state){ 0 });
    pipe->bind_depth_stencil_alpha_state(pipe, dsa);
