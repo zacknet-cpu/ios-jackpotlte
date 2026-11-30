@@ -1,0 +1,74 @@
+Redwood (11-30): CLPER_OLD encoding experiments for the Mali-G71 r0p0
+
+The G71 here is r0p0 (GPU_ID 0x60a00002). Its CLPER_OLD returns 0 for every lane, in
+compute (11-29 selftests) and in fragment shaders (--selftest deriv: every derivative 0).
+Three switches, all off by default, read from the environment at compile time:
+  AIR_BI_CLPER_SWAP=1       lane in the first source, value in the second
+  AIR_BI_CLPER_LANE_FULL=1  the lane as the whole register, not byte 0
+  AIR_BI_CLPER_VALUE_MOV=1  the value copied to a fresh register first
+
+diff -ruN a/src/panfrost/compiler/bifrost_compile.c b/src/panfrost/compiler/bifrost_compile.c
+--- a/src/panfrost/compiler/bifrost_compile.c	2026-11-29 20:12:20.056152436 -0500
++++ b/src/panfrost/compiler/bifrost_compile.c	2026-11-29 20:12:20.063078736 -0500
+@@ -1794,6 +1794,28 @@
+    return e && *e && *e != '0';
+ }
+ 
++/* 11-30 (Redwood, the G71 here is r0p0 and its CLPER_OLD returns 0 for every lane, in compute
++ * and fragment shaders): encoding experiments, all off by default.
++ *   AIR_BI_CLPER_SWAP=1        lane in the FIRST source, value in the second
++ *   AIR_BI_CLPER_LANE_FULL=1   the lane as the whole 32-bit register, not its byte 0
++ *   AIR_BI_CLPER_VALUE_MOV=1   the value copied to a fresh register by MOV.i32 first */
++static bi_index
++bi_clper_old_x(bi_builder *b, bi_index value, bi_index lane)
++{
++   if (bi_redwood_knob("AIR_BI_CLPER_VALUE_MOV"))
++      value = bi_mov_i32(b, value);
++   if (bi_redwood_knob("AIR_BI_CLPER_LANE_FULL") || bi_redwood_knob("AIR_BI_CLPER_SWAP")) {
++      /* the register itself (an immediate lane becomes a register too) */
++      bi_index l = lane;
++      if (l.type == BI_INDEX_NORMAL || l.type == BI_INDEX_REGISTER)
++         l.swizzle = BI_SWIZZLE_H01;
++      lane = bi_mov_i32(b, l);
++   }
++   if (bi_redwood_knob("AIR_BI_CLPER_SWAP"))
++      return bi_clper_old_i32(b, lane, value);
++   return bi_clper_old_i32(b, value, lane);
++}
++
+ static bi_index
+ bi_clper_old_lane(bi_builder *b, bi_index s0, bi_index lane32)
+ {
+@@ -1801,9 +1823,9 @@
+    if (bi_redwood_knob("AIR_BI_NO_CLPER"))
+       return bi_mov_i32(b, s0);
+    if (!bi_redwood_knob("AIR_BI_CLPER_LANE_MASK"))
+-      return bi_clper_old_i32(b, s0, bi_byte(lane32, 0));
++      return bi_clper_old_x(b, s0, bi_byte(lane32, 0));
+    bi_index masked = bi_lshift_and_i32(b, lane32, bi_imm_u32(3), bi_imm_u8(0));
+-   bi_index v = bi_clper_old_i32(b, s0, bi_byte(masked, 0));
++   bi_index v = bi_clper_old_x(b, s0, bi_byte(masked, 0));
+    bi_index in_range = bi_icmp_u32(b, lane32, bi_imm_u32(4), BI_CMPF_LT, BI_RESULT_TYPE_M1);
+    return bi_lshift_and_i32(b, v, in_range, bi_imm_u8(0));
+ }
+@@ -1822,7 +1844,7 @@
+ 
+       if (bi_redwood_knob("AIR_BI_NO_CLPER"))
+          return bi_mov_i32(b, s0);
+-      return bi_clper_old_i32(b, s0, s1);
++      return bi_clper_old_x(b, s0, s1);
+    } else {
+       return bi_clper_i32(b, s0, s1, BI_INACTIVE_RESULT_ZERO, lop,
+                           BI_SUBGROUP_SUBGROUP4);
+@@ -2159,9 +2181,9 @@
+          bi_index bit = bi_lshift_or_i32(b, bi_imm_u32(1), bi_zero(), bi_byte(lane, 0));
+          bi_index offer = bi_csel_i32(b, bi_src_index(&instr->src[0]), bi_zero(), bit,
+                                       bi_zero(), BI_CMPF_NE);
+-         bi_index acc = bi_clper_old_i32(b, offer, bi_imm_u8(0));
++         bi_index acc = bi_clper_old_x(b, offer, bi_imm_u8(0));
+          for (unsigned l = 1; l < 4; ++l)
+-            acc = bi_lshift_or_i32(b, bi_clper_old_i32(b, offer, bi_imm_u8(l)), acc,
++            acc = bi_lshift_or_i32(b, bi_clper_old_x(b, offer, bi_imm_u8(l)), acc,
+                                    bi_imm_u8(0));
+          bi_mov_i32_to(b, dst, acc);
+          break;
