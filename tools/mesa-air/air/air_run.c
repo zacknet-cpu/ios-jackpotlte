@@ -601,7 +601,15 @@ run_selftest_frag(struct pipe_screen *screen)
    const nir_shader_compiler_options *fopts =
       screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, fopts, "air_run_selftest_fs");
-   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_uvec4_type(), "c");
+   /* 11-29: AIR_RUN_ST_FMT=u32 (default) | f32 | rgba8 and AIR_RUN_ST_PRIM=strip (default) |
+    * tri: the selftest's target format and primitive, to find why the Mali writes only pixel
+    * (0,0) of this draw while a8mtl's (RGBA8, one big triangle, no vertex buffer) covers 16.
+    * rgba8 writes the float results / 4 (fragcoord 0.5 -> 0.125 -> 32). */
+   const char *stf = getenv("AIR_RUN_ST_FMT"), *stp = getenv("AIR_RUN_ST_PRIM");
+   int st_fmt = stf && !strcmp(stf, "f32") ? 1 : stf && !strcmp(stf, "rgba8") ? 2 : 0;
+   bool st_tri = stp && !strcmp(stp, "tri");
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           st_fmt ? glsl_vec4_type() : glsl_uvec4_type(), "c");
    out->data.location = FRAG_RESULT_DATA0;
    nir_def *v;
    bool deriv = !strcmp(selftest, "deriv");
@@ -638,6 +646,8 @@ run_selftest_frag(struct pipe_screen *screen)
                    nir_read_invocation(&b, px, nir_imm_int(&b, 0)),
                    nir_read_invocation(&b, px, nir_imm_int(&b, 1)));
    }
+   if (st_fmt == 2)
+      v = nir_fmul_imm(&b, v, 0.25);
    nir_store_var(&b, out, v, 0xf);
    b.shader->num_outputs = 1;
    nir_shader *fs = b.shader;
@@ -645,7 +655,9 @@ run_selftest_frag(struct pipe_screen *screen)
 
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
    struct pipe_resource templ = {
-      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R32G32B32A32_UINT,
+      .target = PIPE_TEXTURE_2D,
+      .format = st_fmt == 1 ? PIPE_FORMAT_R32G32B32A32_FLOAT :
+                st_fmt == 2 ? PIPE_FORMAT_R8G8B8A8_UNORM : PIPE_FORMAT_R32G32B32A32_UINT,
       .width0 = 4, .height0 = 4, .depth0 = 1, .array_size = 1,
       .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
    };
@@ -666,10 +678,12 @@ run_selftest_frag(struct pipe_screen *screen)
       .cull_face = PIPE_FACE_NONE, .scissor = 1, .half_pixel_center = 1, .bottom_edge_rule = 1,
       .depth_clip_near = 1, .depth_clip_far = 1 }));
    pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){ 0, 0, 4, 4 });
-   static const float verts[] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1 };
+   static const float strip[] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1 };
+   static const float tri[] = { -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1, 0, 0, 0, 1 };
+   const float *verts = st_tri ? tri : strip;
    struct pipe_resource *vbuf = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER,
-                                                   PIPE_USAGE_DEFAULT, sizeof(verts));
-   pipe_buffer_write(pipe, vbuf, 0, sizeof(verts), verts);
+                                                   PIPE_USAGE_DEFAULT, sizeof(strip));
+   pipe_buffer_write(pipe, vbuf, 0, sizeof(strip), verts);
    pipe->set_vertex_buffers(pipe, 1, &(struct pipe_vertex_buffer){ .buffer.resource = vbuf });
    pipe->bind_vertex_elements_state(pipe, pipe->create_vertex_elements_state(pipe, 1,
       &(struct pipe_vertex_element){ .src_offset = 0, .src_stride = 16, .vertex_buffer_index = 0,
@@ -684,10 +698,12 @@ run_selftest_frag(struct pipe_screen *screen)
       .type = PIPE_SHADER_IR_NIR, .ir.nir = fs }));
    union pipe_color_union clear = { .ui = { 0xaaaaaaaau, 0xaaaaaaaau, 0xaaaaaaaau, 0xaaaaaaaau } };
    pipe->clear(pipe, PIPE_CLEAR_COLOR, NULL, &clear, 0.0, 0);
-   pipe->draw_vbo(pipe, &(struct pipe_draw_info){ .mode = MESA_PRIM_TRIANGLE_STRIP,
+   pipe->draw_vbo(pipe, &(struct pipe_draw_info){ .mode = st_tri ? MESA_PRIM_TRIANGLES
+                                                                 : MESA_PRIM_TRIANGLE_STRIP,
                                                   .index_bounds_valid = true, .max_index = 3,
                                                   .instance_count = 1 },
-                  0, NULL, &(struct pipe_draw_start_count_bias){ .start = 0, .count = 4 }, 1);
+                  0, NULL, &(struct pipe_draw_start_count_bias){ .start = 0,
+                                                                 .count = st_tri ? 3 : 4 }, 1);
    finish_or_say_why(screen, pipe, "selftest frag");
    struct pipe_transfer *xfer;
    uint32_t *p = pipe->texture_map(pipe, rt, 0, PIPE_MAP_READ,
@@ -706,6 +722,12 @@ run_selftest_frag(struct pipe_screen *screen)
              screen->get_name(screen));
    for (unsigned y = 0; y < 4; y++)
       for (unsigned x = 0; x < 4; x++) {
+         if (st_fmt == 2) {
+            const uint8_t *q8 = (const uint8_t *)p + y * xfer->stride + x * 4;
+            printf("  px%02u (%u,%u): %3u %3u %3u %3u (rgba8, value/4)\n", x + 4 * y, x, y,
+                   q8[0], q8[1], q8[2], q8[3]);
+            continue;
+         }
          uint32_t *q = p + y * (xfer->stride / 4) + x * 4;
          if (deriv) {
             float f[4];
@@ -3257,6 +3279,25 @@ main(int argc, char **argv)
          printf("  %.9g\n", (double)((float *)pix)[c]);
       else
          printf("  %u\n", ((uint32_t *)pix)[c]);
+   }
+   /* AIR_RUN_ALL_PIXELS=1 (11-29): component 0 of all 16 pixels, as raw words / halves, to see
+    * which pixels the draw reached (the comparison above reads pixel (0,0) only) */
+   {
+      const char *e = getenv("AIR_RUN_ALL_PIXELS");
+      unsigned bpp = util_format_get_blocksize(templ.format);
+      for (unsigned y = 0; e && *e && *e != '0' && y < HEIGHT; y++) {
+         printf("air_run: row %u, component 0:", y);
+         for (unsigned x = 0; x < WIDTH; x++) {
+            const uint8_t *q = (const uint8_t *)pix + y * xfer->stride + x * bpp;
+            if (rt_is_half)
+               printf(" %.6g", (double)_mesa_half_to_float(*(const uint16_t *)q));
+            else if (rt_is_float)
+               printf(" %.6g", (double)*(const float *)q);
+            else
+               printf(" 0x%08x", *(const uint32_t *)q);
+         }
+         printf("\n");
+      }
    }
    pipe->texture_unmap(pipe, xfer);
 
