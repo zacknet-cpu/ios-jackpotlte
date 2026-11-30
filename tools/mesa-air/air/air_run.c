@@ -1459,6 +1459,16 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
     * (tools/mesa/air-ir3.patch): the tool was lowering correctly while the two harnesses
     * that actually draw were not.
     */
+   /* 11-29: panfrost sets viewport_transform_lowered: the vertex shader itself must apply the
+    * viewport, as libredwoodair does here (air_metal.c). Without it the quad's clip-space
+    * corners (-1..1) reached the Mali as WINDOW coordinates, a square around the origin that
+    * covers pixel (0,0) only: every air_run draw on the Mali shaded that one pixel
+    * (--selftest fragcoord, AIR_RUN_ALL_PIXELS), and the comparisons, which read pixel (0,0),
+    * could not see it. softpipe does not set the cap. */
+   if (nir->info.stage == MESA_SHADER_VERTEX && screen->caps.viewport_transform_lowered) {
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_lower_viewport_transform);
+   }
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             type_size_vec4, nir_lower_io_use_interpolated_input_intrinsics);
    /* What Mesa's state tracker does before it hands a shader to a driver, and the
