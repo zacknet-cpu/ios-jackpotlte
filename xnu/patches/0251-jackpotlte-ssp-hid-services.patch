@@ -1,12 +1,13 @@
 0251 (P12b step 3): HID services for the sensor hub -- accelerometer 0xff00/3, gyroscope
 0xff00/9, compass 0xff00/10, ambient light 0xff00/4, proximity 0xff00/8 (SweetHID.cpp
 SweetSensors / SweetHIDSensor), fed by a listener per sensor type in jackpotlte_ssp.c; a
-sensor runs while a client has set a ReportInterval (a8ssphid=1) or always (a8ssphid=2).
-Default a8ssphid=0: nothing published, the hub driver behaves as in 0249.
+sensor runs while a client has set a ReportInterval (a8ssphid=1, or a8ssp=7 = a8ssp=3 +
+a8ssphid=1 in the same boot-line length) or always (a8ssphid=2). Default: nothing
+published, the hub driver behaves as in 0249.
 
 diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
 --- a/bsd/dev/jackpotlte_ssp.c	2026-11-29 20:48:06.263349868 -0500
-+++ b/bsd/dev/jackpotlte_ssp.c	2026-11-29 20:48:34.258331511 -0500
++++ b/bsd/dev/jackpotlte_ssp.c	2026-11-29 20:52:47.636986494 -0500
 @@ -28,6 +28,17 @@
  void a8_ssp_init(void);
  void a8_ssp_command(const char *args);
@@ -80,7 +81,18 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
  		for (int i = 0; i < 8 && ssp_rx(); i++) {
  			/* bounded burst */
  		}
-@@ -832,3 +872,39 @@
+@@ -789,7 +829,9 @@
+ 	(void)PE_parse_boot_argn("a8ssp", &on, sizeof(on));
+ 	/* 0249: a8ssp=3 = a8ssp=1 a8ssp_usi=1 a8ssp_reset=1 in 8 characters (the everyday
+ 	 * boot-args are near the 607-character limit): the start that worked on 11-29 try 29 */
+-	if (on == 3) {
++	/* 0251: a8ssp=7 = a8ssp=3 + the HID services (SweetHID.cpp SweetSensors, as a8ssphid=1),
++	 * same length on the boot line */
++	if (on == 3 || on == 7) {
+ 		ssp_full = true;
+ 		on = 1;
+ 	}
+@@ -832,3 +874,39 @@
  		printf("JACKPOTLTE SSP: thread start failed\n");
  	}
  }
@@ -122,8 +134,8 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
 +}
 diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:48:06.264679268 -0500
-+++ b/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:50:23.784613140 -0500
-@@ -915,3 +915,340 @@
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:52:47.637209194 -0500
+@@ -915,3 +915,347 @@
  	registerService();
  	return made != 0;
  }
@@ -138,6 +150,7 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 + *   ambient light 0xff00/4  AmbientLightSensor (12), level = lux, colour space 1,
 + *                           illuminance 0xC000B (lux), colour temperature 0xC000A (K)
 + *   proximity     0xff00/8  Proximity (14), mask kIOHIDProximityDetectionReceiver when near
++ * a8ssp=7 = a8ssp=3 + a8ssphid=1 (same boot-line length; the everyday args are at the limit).
 + * Boot-arg a8ssphid: 0 (default) none; 1 publish, a sensor runs while a client has set a
 + * ReportInterval on its service (CoreMotion does when it starts updates; 0 stops it);
 + * 2 publish and run every sensor at its default period (a test without clients).
@@ -384,11 +397,17 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +{
 +	thread_t t;
 +
++	int ssp = 0;
++
 +	fMode = 0;
 +	(void)PE_parse_boot_argn("a8ssphid", &fMode, sizeof(fMode));
++	(void)PE_parse_boot_argn("a8ssp", &ssp, sizeof(ssp));
++	if (fMode == 0 && ssp == 7) {
++		fMode = 1;              /* a8ssp=7: hub (as 3) + these services, on demand */
++	}
 +	if (fMode != 1 && fMode != 2) {
-+		IOLog("SWEET SENSORS: off (a8ssphid=1 publishes accelerometer, gyro, compass, light and "
-+		    "proximity HID services; needs a8ssp=3)\n");
++		IOLog("SWEET SENSORS: off (a8ssp=7, or a8ssphid=1 with a8ssp=3, publishes accelerometer, "
++		    "gyro, compass, light and proximity HID services)\n");
 +		return false;
 +	}
 +	if (!IOService::start(provider)) {
