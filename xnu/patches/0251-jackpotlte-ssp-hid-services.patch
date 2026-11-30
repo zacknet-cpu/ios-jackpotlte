@@ -4,11 +4,12 @@ SweetSensors / SweetHIDSensor), fed by a listener per sensor type in jackpotlte_
 sensor runs while a client has set a ReportInterval (a8ssphid=1, or a8ssp=7 = a8ssp=3 +
 a8ssphid=1 in the same boot-line length) or always (a8ssphid=2). Default: nothing
 published, the hub driver behaves as in 0249.
+0251e (11-30): the proximity service publishes Placement = 1 (backboardd ignores a 0xff00/8 service
+without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); setProperties logs every key.
 
-diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
---- a/bsd/dev/jackpotlte_ssp.c	2026-11-29 20:48:06.263349868 -0500
-+++ b/bsd/dev/jackpotlte_ssp.c	2026-11-29 20:52:47.636986494 -0500
-@@ -28,6 +28,17 @@
+--- a/bsd/dev/jackpotlte_ssp.c
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -28,6 +28,17 @@ extern bool a8_probe_read32(vm_offset_t va, uint32_t *value, uint32_t *esr);
  void a8_ssp_init(void);
  void a8_ssp_command(const char *args);
  
@@ -26,7 +27,7 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
  /* Windows (all outside 0x10800000-0x10afffff) */
  #define SSP_SPI_PA      0x13980000u     /* SPI4 (USI2_CH0) */
  #define SSP_TOP_PA      0x139b0000u     /* pin controller TOP */
-@@ -110,6 +121,19 @@
+@@ -110,6 +121,19 @@ static struct {
  
  static int ssp_sleep_ev;
  
@@ -46,7 +47,7 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
  static void
  ssp_sleep_ms(uint32_t ms)
  {
-@@ -370,6 +394,9 @@
+@@ -370,6 +394,9 @@ ssp_parse(uint32_t len)
  				uint32_t dt = u32at(s + sz);
  
  				ssp.samples[type]++;
@@ -56,7 +57,7 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
  				if (ssp.print_type == type && ssp.print_left > 0) {
  					ssp.print_left--;
  					ssp_print_sample(type, s, dt);
-@@ -615,11 +642,38 @@
+@@ -615,11 +642,38 @@ ssp_thread(void *arg, wait_result_t w)
  			ssp_sleep_ms(100);
  			ssp.state = ssp_start() ? 3 : 4;
  			printf("JACKPOTLTE SSP: after the MCU's RESET: %s\n", ssp.state == 3 ? "running" : "no answer");
@@ -95,7 +96,7 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
  		for (int i = 0; i < 8 && ssp_rx(); i++) {
  			/* bounded burst */
  		}
-@@ -789,7 +843,9 @@
+@@ -789,7 +843,9 @@ a8_ssp_init(void)
  	(void)PE_parse_boot_argn("a8ssp", &on, sizeof(on));
  	/* 0249: a8ssp=3 = a8ssp=1 a8ssp_usi=1 a8ssp_reset=1 in 8 characters (the everyday
  	 * boot-args are near the 607-character limit): the start that worked on 11-29 try 29 */
@@ -106,7 +107,7 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
  		ssp_full = true;
  		on = 1;
  	}
-@@ -832,3 +888,39 @@
+@@ -832,3 +888,39 @@ a8_ssp_init(void)
  		printf("JACKPOTLTE SSP: thread start failed\n");
  	}
  }
@@ -146,10 +147,9 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
 +{
 +	return ssp.have_mask ? ssp.mask : 0;
 +}
-diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
---- a/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:48:06.264679268 -0500
-+++ b/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:52:47.637209194 -0500
-@@ -915,3 +915,368 @@
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -915,3 +915,395 @@ SweetThermal::start(IOService *provider)
  	registerService();
  	return made != 0;
  }
@@ -243,6 +243,15 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +		return false;
 +	}
 +	fIntervalUs = kSweetSensors[fIndex].defaultMs * 1000;
++	/* 0251e: backboardd (BKHIDUISensorConfiguratorFactory -> _proximityServiceWrapper block)
++	 * takes a 0xff00/8 service only with Placement == 1 (the top / receiver sensor) and returns
++	 * nil otherwise ("ignoring discrete prox service %llX not top placement"); that nil in its
++	 * wrapper list was try 32's "-[NSNull applyUIMode:]" crash loop. NeedsHostState stays unset:
++	 * the discrete wrapper, which sets DetectionMode (0 off .. 5 passive pocket),
++	 * ScreenUnlocked and ReceiverProximityReset on the service (logged in setProperties). */
++	if (kSweetSensors[fIndex].event == kIOHIDEventTypeProximity) {
++		setProperty("Placement", 1ULL, 32);
++	}
 +	if (a8_ssp_listen(kSweetSensors[fIndex].sspType, &SweetHIDSensor::sample, this) != 0) {
 +		IOLog("SWEET SENSORS: %s: the hub driver has no sample size for type %u\n",
 +		    kSweetSensors[fIndex].product, kSweetSensors[fIndex].sspType);
@@ -260,6 +269,24 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +{
 +	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
 +	OSNumber *num = dict ? OSDynamicCast(OSNumber, dict->getObject("ReportInterval")) : NULL;
++
++	/* 0251e: say what the event system / backboardd sets (numbers; other values by name only) */
++	if (dict != NULL) {
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(dict);
++		OSSymbol *key;
++
++		while (it != NULL && (key = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
++			OSNumber *v = OSDynamicCast(OSNumber, dict->getObject(key));
++			if (v != NULL) {
++				IOLog("SWEET SENSORS: %s: set %s = %llu\n", kSweetSensors[fIndex].product,
++				    key->getCStringNoCopy(), v->unsigned64BitValue());
++			} else {
++				IOLog("SWEET SENSORS: %s: set %s\n", kSweetSensors[fIndex].product,
++				    key->getCStringNoCopy());
++			}
++		}
++		OSSafeReleaseNULL(it);
++	}
 +
 +	if (num != NULL) {
 +		uint64_t us = num->unsigned64BitValue();
@@ -475,8 +502,8 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +	 * = all but the ambient light sensor: try 32 published it and backboardd crashed in a loop
 +	 * ("-[NSNull applyUIMode:]") from the first display-off on. a8ssphidm=0x1f publishes it again. */
 +	/* 11-30: by a8ssp (same boot-line length): 7 = accel, gyro, compass; 8 + light; 9 + proximity.
-+	 * backboardd's proximity wrappers (BKHIDUI*ProximityServiceWrapper) want NeedsHostState /
-+	 * ProxDetectionMode, which this service does not publish yet: the likelier try-32 cause. */
++	 * Try 32's crash was the proximity service without Placement = 1 (backboardd's factory gave
++	 * nil for it); 0251e publishes Placement, so a8ssp=9 is the proximity try. */
 +	uint32_t pick, sspv = 0;
 +
 +	(void)PE_parse_boot_argn("a8ssp", &sspv, sizeof(sspv));
@@ -518,10 +545,9 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +}
 +#endif /* JACKPOTLTE */
 +
-diff -ruN a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
---- a/iokit/KernelConfigTables.cpp	2026-11-29 20:48:34.238067513 -0500
-+++ b/iokit/KernelConfigTables.cpp	2026-11-29 20:50:23.784395940 -0500
-@@ -99,6 +99,11 @@
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -99,6 +99,11 @@ const char * gIOKernelConfigTables =
      "     'IOProviderClass' = IOResources;"
      "     'IOMatchCategory' = SweetThermal;"
      "   },"
