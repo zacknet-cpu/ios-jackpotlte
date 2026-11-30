@@ -26,7 +26,7 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
  /* Windows (all outside 0x10800000-0x10afffff) */
  #define SSP_SPI_PA      0x13980000u     /* SPI4 (USI2_CH0) */
  #define SSP_TOP_PA      0x139b0000u     /* pin controller TOP */
-@@ -110,6 +121,14 @@
+@@ -110,6 +121,19 @@
  
  static int ssp_sleep_ev;
  
@@ -37,11 +37,16 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
 +} ssp_listen[32];
 +static volatile uint32_t ssp_want_ms[32];
 +static uint32_t ssp_have_ms[32];        /* what the MCU was last told; SSP thread only */
++/* 11-30: the compass's static matrix, the 27 bytes Android sends at start (set_pdc_matrix:
++ * CMD_SETVALUE, type 2, sub 32) -- the phone's device tree ssp-mag-array */
++static const uint8_t ssp_mag_array[27] = { 0xcf, 0x52, 0xc9, 0x04, 0xda, 0x89, 0xfe, 0xc5, 0xd5,
++    0x37, 0x23, 0x54, 0xf3, 0x81, 0xff, 0xa7, 0x02, 0x2b, 0xe6, 0xe8, 0xbf, 0xfc, 0xf3, 0xd0, 0x09, 0xc5, 0x15 };
++static bool ssp_mag_sent;               /* again after an MCU RESET; SSP thread only */
 +
  static void
  ssp_sleep_ms(uint32_t ms)
  {
-@@ -370,6 +389,9 @@
+@@ -370,6 +394,9 @@
  				uint32_t dt = u32at(s + sz);
  
  				ssp.samples[type]++;
@@ -51,17 +56,26 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
  				if (ssp.print_type == type && ssp.print_left > 0) {
  					ssp.print_left--;
  					ssp_print_sample(type, s, dt);
-@@ -615,11 +637,29 @@
+@@ -615,11 +642,38 @@
  			ssp_sleep_ms(100);
  			ssp.state = ssp_start() ? 3 : 4;
  			printf("JACKPOTLTE SSP: after the MCU's RESET: %s\n", ssp.state == 3 ? "running" : "no answer");
 +			/* 0251: the MCU forgot every sensor: tell it again below */
 +			memset(ssp_have_ms, 0, sizeof(ssp_have_ms));
++			ssp_mag_sent = false;
  		}
  		if (r != 0 && ssp.state == 3) {
  			ssp_request(r - 1u, ssp.req_type, ssp.req_ms);
  		}
  		ssp.req = 0;
++		if (ssp.state == 3 && !ssp_mag_sent && ssp_full) {
++			ssp_mag_sent = true;
++			if (ssp_cmd(CMD_SETVALUE, 2, 32, ssp_mag_array, sizeof(ssp_mag_array), NULL, 0) < 0) {
++				printf("JACKPOTLTE SSP: no answer to the compass matrix\n");
++			} else {
++				printf("JACKPOTLTE SSP: compass matrix sent (27 bytes, device tree ssp-mag-array)\n");
++			}
++		}
 +		/* 0251: the HID services' wishes, one change per pass */
 +		for (uint32_t t = 0; t < 32 && ssp.state == 3; t++) {
 +			uint32_t w = ssp_want_ms[t];
@@ -81,18 +95,18 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
  		for (int i = 0; i < 8 && ssp_rx(); i++) {
  			/* bounded burst */
  		}
-@@ -789,7 +829,9 @@
+@@ -789,7 +843,9 @@
  	(void)PE_parse_boot_argn("a8ssp", &on, sizeof(on));
  	/* 0249: a8ssp=3 = a8ssp=1 a8ssp_usi=1 a8ssp_reset=1 in 8 characters (the everyday
  	 * boot-args are near the 607-character limit): the start that worked on 11-29 try 29 */
 -	if (on == 3) {
-+	/* 0251: a8ssp=7 = a8ssp=3 + the HID services (SweetHID.cpp SweetSensors, as a8ssphid=1),
-+	 * same length on the boot line */
-+	if (on == 3 || on == 7) {
++	/* 0251: a8ssp=7/8/9 = a8ssp=3 + the HID services (SweetHID.cpp SweetSensors, as
++	 * a8ssphid=1; 7 motion+compass, 8 + light, 9 + proximity), same length on the boot line */
++	if (on == 3 || (on >= 7 && on <= 9)) {
  		ssp_full = true;
  		on = 1;
  	}
-@@ -832,3 +874,39 @@
+@@ -832,3 +888,39 @@
  		printf("JACKPOTLTE SSP: thread start failed\n");
  	}
  }
@@ -135,7 +149,7 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
 diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:48:06.264679268 -0500
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:52:47.637209194 -0500
-@@ -915,3 +915,363 @@
+@@ -915,3 +915,368 @@
  	registerService();
  	return made != 0;
  }
@@ -288,20 +302,20 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +			me->fV[i] = -(int32_t)sweet_s16(s + 2 * i) * 16;        /* 65536 / 4096 */
 +		}
 +		break;
-+	case 4:         /* gyroscope: 16.4 / (deg/s) (2000 dps range) -> rad/s */
++	case 4:         /* gyroscope: 0.035 deg/s per count (Samsung HAL GyroSensor, LSM6DSL) -> rad/s */
 +		if (size < 6) {
 +			return;
 +		}
 +		for (int i = 0; i < 3; i++) {
-+			me->fV[i] = (int32_t)((int64_t)sweet_s16(s + 2 * i) * 69745 / 1000);
++			me->fV[i] = (int32_t)((int64_t)sweet_s16(s + 2 * i) * 40033 / 1000);  /* 0.000610865 * 65536 */
 +		}
 +		break;
-+	case 2:         /* compass: 0.15 uT per count (AK09916-class; unverified on this board) */
++	case 2:         /* compass: 0.06 uT per count (Samsung HAL MagneticSensor, AKM vendor) */
 +		if (size < 6) {
 +			return;
 +		}
 +		for (int i = 0; i < 3; i++) {
-+			me->fV[i] = (int32_t)((int64_t)sweet_s16(s + 2 * i) * 9830);
++			me->fV[i] = (int32_t)((int64_t)sweet_s16(s + 2 * i) * 3932);  /* 0.06 * 65536 */
 +		}
 +		break;
 +	case 5:         /* light: lux u32, colour temperature s32 */
@@ -402,7 +416,7 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +	fMode = 0;
 +	(void)PE_parse_boot_argn("a8ssphid", &fMode, sizeof(fMode));
 +	(void)PE_parse_boot_argn("a8ssp", &ssp, sizeof(ssp));
-+	if (fMode == 0 && ssp == 7) {
++	if (fMode == 0 && ssp >= 7 && ssp <= 9) {
 +		fMode = 1;              /* a8ssp=7: hub (as 3) + these services, on demand */
 +	}
 +	if (fMode != 1 && fMode != 2) {
@@ -460,8 +474,13 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +	/* a8ssphidm: which of the table's services to publish (bit i = kSweetSensors[i]). Default 0x17
 +	 * = all but the ambient light sensor: try 32 published it and backboardd crashed in a loop
 +	 * ("-[NSNull applyUIMode:]") from the first display-off on. a8ssphidm=0x1f publishes it again. */
-+	uint32_t pick = 0x17;
++	/* 11-30: by a8ssp (same boot-line length): 7 = accel, gyro, compass; 8 + light; 9 + proximity.
++	 * backboardd's proximity wrappers (BKHIDUI*ProximityServiceWrapper) want NeedsHostState /
++	 * ProxDetectionMode, which this service does not publish yet: the likelier try-32 cause. */
++	uint32_t pick, sspv = 0;
 +
++	(void)PE_parse_boot_argn("a8ssp", &sspv, sizeof(sspv));
++	pick = sspv == 9 ? 0x1f : sspv == 8 ? 0x0f : 0x07;
 +	(void)PE_parse_boot_argn("a8ssphidm", &pick, sizeof(pick));
 +	for (unsigned i = 0; i < SWEET_SENSOR_COUNT; i++) {
 +		SweetHIDSensor *s;
