@@ -659,9 +659,13 @@ run_selftest_frag(struct pipe_screen *screen)
       .rt[0].colormask = PIPE_MASK_RGBA }));
    pipe->bind_depth_stencil_alpha_state(pipe, pipe->create_depth_stencil_alpha_state(pipe,
       &(struct pipe_depth_stencil_alpha_state){ 0 }));
+   /* 11-29: scissor on, box = the target, as libredwoodair draws (air_metal.c): without it the
+    * Mali wrote only pixel (0,0) of this 4x4 draw (--selftest fragcoord), while a8mtl's Metal
+    * path, which sets one, covers all 16 */
    pipe->bind_rasterizer_state(pipe, pipe->create_rasterizer_state(pipe, &(struct pipe_rasterizer_state){
-      .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+      .cull_face = PIPE_FACE_NONE, .scissor = 1, .half_pixel_center = 1, .bottom_edge_rule = 1,
       .depth_clip_near = 1, .depth_clip_far = 1 }));
+   pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){ 0, 0, 4, 4 });
    static const float verts[] = { -1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1 };
    struct pipe_resource *vbuf = pipe_buffer_create(screen, PIPE_BIND_VERTEX_BUFFER,
                                                    PIPE_USAGE_DEFAULT, sizeof(verts));
@@ -2912,10 +2916,12 @@ main(int argc, char **argv)
       &(struct pipe_depth_stencil_alpha_state){ 0 });
    pipe->bind_depth_stencil_alpha_state(pipe, dsa);
    void *rast = pipe->create_rasterizer_state(pipe, &(struct pipe_rasterizer_state){
-      .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
+      .cull_face = PIPE_FACE_NONE, .scissor = 1, .half_pixel_center = 1, .bottom_edge_rule = 1,
       .depth_clip_near = 1, .depth_clip_far = 1,
    });
    pipe->bind_rasterizer_state(pipe, rast);
+   /* 11-29: as in the selftest above (the Mali covered only pixel (0,0) without it) */
+   pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){ 0, 0, WIDTH, HEIGHT });
 
    /* every constant buffer the shader reads, filled with the pattern */
    struct pipe_shader_buffer fsb[32] = { 0 };
