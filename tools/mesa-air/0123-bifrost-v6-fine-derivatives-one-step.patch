@@ -1,0 +1,48 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] bifrost: G71 fine derivatives are the first DSTEP alone (0123)
+
+Measured on the phone (air_run --selftest deriv, a8-p13-air 7966189): the first step of each
+0122 chain alone is the exact fine derivative (ddx(x*y) = y, ddy(x*y) = x at every pixel);
+the second averages it over the other axis of the quad (the value at the quad centre for all
+four pixels, which is what Arm emits for GLSL dFdx/dFdy). So ddx/ddy and the _fine forms take
+one step and the _coarse forms two. AIR_BI_DERIV_TWO_STEP=1 restores Arm's choice for all.
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -1863,11 +1863,18 @@
+  * (environment, e.g. air_run on the phone): AIR_BI_DERIV_CLPER=1 the old CLPER_OLD path,
+  * AIR_BI_DERIV_SWAP=1 swap the chains, AIR_BI_DERIV_NEGY=1 negate dFdy,
+  * AIR_BI_DERIV_STAGE1=1 first step only (to read what one step computes). */
++/* 0123 (measured on the phone 11-30, air_run --selftest deriv modes 1-4): the FIRST step
++ * alone is the exact fine derivative (ddx(x*y) = y at every pixel, ddy(x*y) = x); the
++ * second step averages it over the other axis of the quad, giving the value at the quad
++ * centre for all four pixels -- what Arm emits for GLSL dFdx/dFdy, a valid coarse
++ * derivative. So fine and plain derivatives take one step, coarse ones two
++ * (AIR_BI_DERIV_TWO_STEP=1: every derivative two steps, exactly as Arm does). */
+ static bi_index
+-bi_v6_deriv_f32(bi_builder *b, bi_index v, unsigned axis)
++bi_v6_deriv_f32(bi_builder *b, bi_index v, unsigned axis, bool coarse)
+ {
+    bool y = (axis == 2) != !!bi_redwood_knob("AIR_BI_DERIV_SWAP");
+-   bool stage1 = bi_redwood_knob("AIR_BI_DERIV_STAGE1");
++   bool stage1 = bi_redwood_knob("AIR_BI_DERIV_STAGE1") ||
++                 (!coarse && !bi_redwood_knob("AIR_BI_DERIV_TWO_STEP"));
+    bi_index d;
+ 
+    if (y) {
+@@ -1893,12 +1900,12 @@
+ 
+    if (b->shader->arch == 6 && !bi_redwood_knob("AIR_BI_DERIV_CLPER")) {
+       if (sz == 32) {
+-         bi_mov_i32_to(b, dst, bi_v6_deriv_f32(b, s0, axis));
++         bi_mov_i32_to(b, dst, bi_v6_deriv_f32(b, s0, axis, coarse));
+       } else {
+          assert(sz == 16);
+-         bi_index lo = bi_v6_deriv_f32(b, bi_f16_to_f32(b, bi_half(s0, false)), axis);
++         bi_index lo = bi_v6_deriv_f32(b, bi_f16_to_f32(b, bi_half(s0, false)), axis, coarse);
+          bi_index hi = instr->def.num_components > 1
+-                          ? bi_v6_deriv_f32(b, bi_f16_to_f32(b, bi_half(s0, true)), axis)
++                          ? bi_v6_deriv_f32(b, bi_f16_to_f32(b, bi_half(s0, true)), axis, coarse)
+                           : lo;
+          bi_v2f32_to_v2f16_to(b, dst, lo, hi);
+       }
