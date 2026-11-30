@@ -524,7 +524,14 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "mul_hi")) {
       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "popcount")) {
-      r = nir_bit_count(&c->b, a[0]);
+      /* 11-30: a 64-bit count as the halves' counts added -- Bifrost's bit-size
+       * lowering asserts on a 64-bit bit_count (MPSCore bitwisePopcount_*64), and
+       * TGSI has none either (air_run used to split it for softpipe only) */
+      if (a[0]->bit_size == 64)
+         r = nir_iadd(&c->b, nir_bit_count(&c->b, nir_unpack_64_2x32_split_x(&c->b, a[0])),
+                      nir_bit_count(&c->b, nir_unpack_64_2x32_split_y(&c->b, a[0])));
+      else
+         r = nir_bit_count(&c->b, a[0]);
    } else if (!strcmp(op, "clz")) {
       r = nir_uclz(&c->b, a[0]);
    } else if (!strcmp(op, "ctz")) {

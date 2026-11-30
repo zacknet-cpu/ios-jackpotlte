@@ -4724,9 +4724,28 @@ translate_body(struct air_ctx *c)
    for (unsigned oi = 0; oi < num_order; oi++)
       reachable[order[oi]] = true;
 
+   /* 11-30: blocks reached only through a branch on a translation-time constant
+    * (a function constant, or a global its static initializer sets from one) are
+    * not translated. MPSImage's histogram kernels branch on MPSImageLinkingEnabled
+    * (= function constant 121 & 1): the linking side stores pointers into a struct
+    * and calls a stitched function, which the module cannot run without its graph,
+    * and its refusal stopped the whole kernel. In reverse post order every forward
+    * predecessor is visited first, so a block is live when the entry or a visited
+    * live predecessor may branch to it (a loop header reached only by its back edge
+    * is dead with its loop). phi_ok: the edges a pointer phi may take. */
+   bool *live = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   bool *visited = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   bool *phi_ok = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   live[0] = true;
+
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
       const struct air_block *blk = &f->blocks[bi];
+      visited[bi] = true;
+      if (!live[bi])
+         continue;
+      for (unsigned k = 0; k < f->num_blocks; k++)
+         phi_ok[k] = reachable[k] && (!visited[k] || live[k]);
       nir_block *nb = nir_block_of(c, blk);
       c->b.cursor = nir_after_block(nb);
 
@@ -4736,7 +4755,7 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
-            if (!resolve_pointer_phi(c, in, reachable))
+            if (!resolve_pointer_phi(c, in, phi_ok))
                return false;
             continue;
          }
@@ -4785,16 +4804,27 @@ translate_body(struct air_ctx *c)
          break;
       case AIR_OP_BR:
          if (term->num_targets == 1) {
+            live[term->targets[0] - f->blocks] = true;
             nir_goto(&c->b, nir_block_of(c, term->targets[0]));
          } else {
             nir_def *cond = air_get_ssa(c, term->operands[0]);
             if (!cond)
                return false;
-            if (term->targets[0] == term->targets[1])
+            uint64_t k;
+            if (term->targets[0] == term->targets[1]) {
+               live[term->targets[0] - f->blocks] = true;
                nir_goto(&c->b, nir_block_of(c, term->targets[0]));
-            else
+            } else if (cond->num_components == 1 && const_offset(cond, &k)) {
+               /* a translation-time constant: only the side it takes exists */
+               const struct air_block *t = term->targets[(k & 1) ? 0 : 1];
+               live[t - f->blocks] = true;
+               nir_goto(&c->b, nir_block_of(c, t));
+            } else {
+               live[term->targets[0] - f->blocks] = true;
+               live[term->targets[1] - f->blocks] = true;
                nir_goto_if(&c->b, nir_block_of(c, term->targets[0]), cond,
                            nir_block_of(c, term->targets[1]));
+            }
          }
          break;
       case AIR_OP_SWITCH: {
@@ -4814,6 +4844,8 @@ translate_body(struct air_ctx *c)
          nir_def *cond = air_get_ssa(c, term->operands[0]);
          if (!cond)
             return false;
+         for (unsigned t = 0; t < term->num_targets; t++)
+            live[term->targets[t] - f->blocks] = true;
          nir_block *deflt = nir_block_of(c, term->targets[0]);
          unsigned n = term->num_targets - 1;
          for (unsigned k = 0; k < n; k++) {

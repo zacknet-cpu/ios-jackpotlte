@@ -1,0 +1,43 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] bifrost: texture remat never crosses a side effect (0121)
+
+0120 copies a texture read down to each use. A copy placed after an image store, a barrier,
+a fence or a call could read what the shader itself just wrote, which the original read did
+not. Copy only when every instruction between the read and the use can be reordered
+(NIR_INTRINSIC_CAN_REORDER, no calls). No change for MPSImage k9x9* (no stores in between).
+
+--- a/src/panfrost/compiler/bifrost_compile.c	2026-11-30 01:02:42.793386225 -0500
++++ b/src/panfrost/compiler/bifrost_compile.c	2026-11-30 01:02:42.794276925 -0500
+@@ -5119,6 +5119,23 @@
+  * A texture read is cheap to repeat (cached) where a spill is a TLS round trip, so in a block
+  * with many reads give every use after the first its own copy right before it. Runs after the
+  * last CSE (which would merge the copies again). */
++/* 0120: nothing between a and b (same block, a before b) that a texture read must not
++ * cross: an intrinsic that cannot be reordered (image/memory stores, barriers, fences) */
++static bool
++bi_remat_path_clear(nir_instr *a, nir_instr *b)
++{
++   for (nir_instr *i = nir_instr_next(a); i && i != b; i = nir_instr_next(i)) {
++      if (i->type == nir_instr_type_call)
++         return false;
++      if (i->type == nir_instr_type_intrinsic) {
++         nir_intrinsic_instr *in = nir_instr_as_intrinsic(i);
++         if (!(nir_intrinsic_infos[in->intrinsic].flags & NIR_INTRINSIC_CAN_REORDER))
++            return false;
++      }
++   }
++   return true;
++}
++
+ static bool
+ bi_remat_tex_block(nir_builder *b, nir_block *block)
+ {
+@@ -5153,7 +5170,7 @@
+       nir_foreach_use_safe(src, &tex->def) {
+          nir_instr *user = nir_src_parent_instr(src);
+          if (nir_src_is_if(src) || user->block != block ||
+-             user->type == nir_instr_type_phi)
++             user->type == nir_instr_type_phi || !bi_remat_path_clear(instr, user))
+             continue;
+          nir_tex_instr *copy = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
+          nir_instr_insert_before(user, &copy->instr);
