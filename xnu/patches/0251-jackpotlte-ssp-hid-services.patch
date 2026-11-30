@@ -135,7 +135,7 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
 diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:48:06.264679268 -0500
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:52:47.637209194 -0500
-@@ -915,3 +915,347 @@
+@@ -915,3 +915,353 @@
  	registerService();
  	return made != 0;
  }
@@ -433,9 +433,15 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +SweetSensors::publishThread(void *arg, wait_result_t w __unused)
 +{
 +	SweetSensors *me = (SweetSensors *)arg;
++	uint64_t end, span;
 +
-+	for (int i = 0; i < 300 && a8_ssp_state() != 3; i++) {     /* up to 30 s */
-+		IOSleep(100);
++	/* IOKit matching starts this before bsd_init starts the hub (a8_ssp_init), and the hub
++	 * then needs the MCU reset (~2 s): wait on the clock, not a loop count, for up to 120 s;
++	 * stop early only when the hub says it has no answer (state 4). try 31 gave up at state 0. */
++	nanoseconds_to_absolutetime(120ULL * NSEC_PER_SEC, &span);
++	end = mach_absolute_time() + span;
++	while (a8_ssp_state() != 3 && a8_ssp_state() != 4 && mach_absolute_time() < end) {
++		IOSleep(200);
 +	}
 +	me->publish();
 +	me->release();
