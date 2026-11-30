@@ -8,6 +8,7 @@ published, the hub driver behaves as in 0249.
 without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); setProperties logs every key.
 0251f (11-30, try 35): proximity runs while backboardd's DetectionMode is not 0 (its discrete wrapper sets no ReportInterval); each near/far change is logged.
 0251g (11-30, try 33b): a sensor ADD that loses its handshake (hub busy streaming) is retried up to 5 times instead of being marked on (the gyro never started).
+0251h (11-30, try 36: 5 sensors always on jammed the hub): mcu_int1 frames are read before ap_int goes low and while a command waits for mcu_int2 (the vendor's IRQ thread reads them at any time), and drained after a failed handshake; ADDs at least 1 s apart, the gyro last; a failed ADD is retried after 1, 2, 4 s (3 retries, was every 10 ms pass); `ssp` shows rx_in_wait.
 
 --- a/bsd/dev/jackpotlte_ssp.c
 +++ b/bsd/dev/jackpotlte_ssp.c
@@ -29,7 +30,15 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
  /* Windows (all outside 0x10800000-0x10afffff) */
  #define SSP_SPI_PA      0x13980000u     /* SPI4 (USI2_CH0) */
  #define SSP_TOP_PA      0x139b0000u     /* pin controller TOP */
-@@ -110,6 +121,20 @@ static struct {
+@@ -102,6 +113,7 @@ static struct {
+ 	volatile int    print_type;
+ 	volatile int    print_left;
+ 	uint64_t        frames, answers, unmatched, bad, timeouts, spi_to, unparsed;
++	uint64_t        rx_in_wait;     /* 0251h: frames read while a command waited for mcu_int2 */
+ 	uint64_t        samples[32];
+ 	uint32_t        bad_logged;
+ 	uint8_t         frame[MAX_FRAME];
+@@ -110,6 +122,22 @@ static struct {
  
  static int ssp_sleep_ev;
  
@@ -40,6 +49,8 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
 +} ssp_listen[32];
 +static volatile uint32_t ssp_want_ms[32];
 +static uint8_t ssp_add_fail[32];        /* 0251g: failed ADDs in a row per type */
++static uint64_t ssp_add_next[32];       /* 0251h: no ADD retry of this type before (abs time) */
++static uint64_t ssp_add_gap;            /* 0251h: no ADD of any type before (abs time) */
 +static uint32_t ssp_have_ms[32];        /* what the MCU was last told; SSP thread only */
 +/* 11-30: the compass's static matrix, the 27 bytes Android sends at start (set_pdc_matrix:
 + * CMD_SETVALUE, type 2, sub 32) -- the phone's device tree ssp-mag-array */
@@ -50,7 +61,65 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
  static void
  ssp_sleep_ms(uint32_t ms)
  {
-@@ -370,6 +395,9 @@ ssp_parse(uint32_t len)
+@@ -240,6 +268,13 @@ spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t n)
+ }
+ 
+ /* ---- protocol ---- */
++static bool ssp_rx(void);
++
++/* 0251h (try 36: with 5 sensors on, the gyro's ADD never got mcu_int2 and the hub then held it
++ * low for good): the vendor (stm_v2) reads the hub's frames in its mcu_int1 IRQ thread at any
++ * time, also while do_transfer waits for mcu_int2; this driver has one thread, so a hub with a
++ * report to deliver waited for a read that never came while we waited for its ack. Now the
++ * wait reads what the hub offers (mcu_int1 low), as the vendor's IRQ thread would. */
+ static bool
+ wait_int2(uint32_t level)
+ {
+@@ -247,11 +282,23 @@ wait_int2(uint32_t level)
+ 		if (gpio_get(ssp.alive, GPA1_OFF, PIN_INT2) == level) {
+ 			return true;
+ 		}
++		if (gpio_get(ssp.alive, GPA1_OFF, PIN_INT1) == 0 && ssp_rx()) {
++			ssp.rx_in_wait++;
++			continue;
++		}
+ 		ssp_sleep_ms(3);
+ 	}
+ 	return false;
+ }
+ 
++/* 0251h: read what the hub has queued (bounded) */
++static void
++ssp_drain(void)
++{
++	for (int i = 0; i < 16 && ssp_rx(); i++) {
++	}
++}
++
+ static unsigned ssp_hs_logged;          /* 0248 */
+ static bool ssp_full;                   /* 0249: a8ssp=3 */
+ static volatile bool ssp_reinit;        /* 0248: the MCU sent RESET: run ssp_start again */
+@@ -274,9 +321,11 @@ ssp_send(uint8_t cmd, uint8_t type, uint8_t sub, const void *payload, uint32_t l
+ 	if (len) {
+ 		memcpy(&buf[5], payload, len);
+ 	}
++	ssp_drain();                            /* 0251h: the hub's pending reports first */
+ 	gpio_set(ssp.top, GPG1_OFF, PIN_APINT, 0);
+ 	if (!wait_int2(0)) {
+ 		gpio_set(ssp.top, GPG1_OFF, PIN_APINT, 1);
++		ssp_drain();                    /* 0251h */
+ 		ssp.timeouts++;
+ 		if (ssp_hs_logged++ < 8) {      /* 0248 */
+ 			printf("JACKPOTLTE SSP: handshake: mcu_int2 never went low after ap_int low (cmd %u type %u sub %u)\n",
+@@ -287,6 +336,7 @@ ssp_send(uint8_t cmd, uint8_t type, uint8_t sub, const void *payload, uint32_t l
+ 	ok = spi_xfer(buf, NULL, CMD_LEN);
+ 	gpio_set(ssp.top, GPG1_OFF, PIN_APINT, 1);
+ 	if (!wait_int2(1)) {
++		ssp_drain();                    /* 0251h */
+ 		ssp.timeouts++;
+ 		ok = false;
+ 		if (ssp_hs_logged++ < 8) {      /* 0248 */
+@@ -370,6 +420,9 @@ ssp_parse(uint32_t len)
  				uint32_t dt = u32at(s + sz);
  
  				ssp.samples[type]++;
@@ -60,7 +129,7 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
  				if (ssp.print_type == type && ssp.print_left > 0) {
  					ssp.print_left--;
  					ssp_print_sample(type, s, dt);
-@@ -536,7 +564,7 @@ ssp_pins(void)
+@@ -536,7 +589,7 @@ ssp_pins(void)
  	gpio_func(ssp.top, GPG1_OFF, PIN_BOOT0, 1);
  }
  
@@ -69,7 +138,7 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
  ssp_request(uint32_t cmd, uint32_t type, uint32_t ms)
  {
  	uint8_t v[8];
-@@ -551,6 +579,7 @@ ssp_request(uint32_t cmd, uint32_t type, uint32_t ms)
+@@ -551,6 +604,7 @@ ssp_request(uint32_t cmd, uint32_t type, uint32_t ms)
  		r = ssp_cmd(CMD_REMOVE, (uint8_t)type, 0, v, 4, NULL, 0);
  	}
  	printf("JACKPOTLTE SSP: %s type %u -> %d\n", cmd == CMD_ADD ? "on" : "off", type, r);
@@ -77,7 +146,7 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
  }
  
  static void
-@@ -615,11 +644,47 @@ ssp_thread(void *arg, wait_result_t w)
+@@ -615,11 +669,59 @@ ssp_thread(void *arg, wait_result_t w)
  			ssp_sleep_ms(100);
  			ssp.state = ssp_start() ? 3 : 4;
  			printf("JACKPOTLTE SSP: after the MCU's RESET: %s\n", ssp.state == 3 ? "running" : "no answer");
@@ -97,26 +166,38 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
 +				printf("JACKPOTLTE SSP: compass matrix sent (27 bytes, device tree ssp-mag-array)\n");
 +			}
 +		}
-+		/* 0251: the HID services' wishes, one change per pass */
-+		for (uint32_t t = 0; t < 32 && ssp.state == 3; t++) {
++		/* 0251: the HID services' wishes, one change per pass.
++		 * 0251h (try 36): ADDs at least 1 s apart (the hub jammed when 5 came back to
++		 * back), the gyro last; a failed ADD waits 1, 2, 4 s before its retries (0251g
++		 * retried every 10 ms pass, which made the jam worse), 3 retries at most. */
++		for (uint32_t k = 0; k < 32 && ssp.state == 3; k++) {
++			uint32_t t = (k == 31) ? 4u : (k == 4 ? 31u : k);   /* type 4 (gyro) last */
 +			uint32_t w = ssp_want_ms[t];
++			uint64_t now = mach_absolute_time(), d;
 +
 +			if (w == ssp_have_ms[t]) {
 +				continue;
++			}
++			if (w != 0 && (now < ssp_add_gap || now < ssp_add_next[t])) {
++				continue;       /* not yet: another type may go */
 +			}
 +			if (ssp_have_ms[t] != 0) {
 +				ssp_request(CMD_REMOVE, t, 0);
 +				ssp_have_ms[t] = 0;
 +			}
-+			/* 0251g (try 33b: the gyro's ADD lost its handshake while the hub was streaming
-+			 * and was never sent again): a failed ADD is retried on the next passes (after the
-+			 * rx burst below drains the hub), up to 5 times */
++			if (w != 0) {
++				nanoseconds_to_absolutetime(1000ull * NSEC_PER_MSEC, &d);
++				ssp_add_gap = mach_absolute_time() + d;
++			}
 +			if (w != 0 && ssp_request(CMD_ADD, t, w) < 0) {
-+				if (++ssp_add_fail[t] <= 5) {
-+					printf("JACKPOTLTE SSP: type %u on failed, retry %u of 5\n", t, ssp_add_fail[t]);
++				if (++ssp_add_fail[t] <= 3) {
++					nanoseconds_to_absolutetime((1000ull << (ssp_add_fail[t] - 1)) * NSEC_PER_MSEC, &d);
++					ssp_add_next[t] = mach_absolute_time() + d;
++					printf("JACKPOTLTE SSP: type %u on failed, retry %u of 3 in %u ms\n", t,
++					    ssp_add_fail[t], 1000u << (ssp_add_fail[t] - 1));
 +					break;
 +				}
-+				printf("JACKPOTLTE SSP: type %u on failed 6 times, giving up\n", t);
++				printf("JACKPOTLTE SSP: type %u on failed 4 times, giving up\n", t);
 +			}
 +			ssp_add_fail[t] = 0;
 +			ssp_have_ms[t] = w;
@@ -125,7 +206,23 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
  		for (int i = 0; i < 8 && ssp_rx(); i++) {
  			/* bounded burst */
  		}
-@@ -789,7 +854,9 @@ a8_ssp_init(void)
+@@ -634,12 +736,13 @@ static void
+ ssp_status(void)
+ {
+ 	printf("JACKPOTLTE SSP: state %s, mask %s0x%llx, rev %s%u, frames %llu answers %llu "
+-	    "unmatched %llu bad %llu timeouts %llu spi_timeouts %llu unparsed %llu\n",
++	    "unmatched %llu bad %llu timeouts %llu spi_timeouts %llu unparsed %llu rx_in_wait %llu\n",
+ 	    ssp_states[ssp.state], ssp.have_mask ? "" : "(none) ", (unsigned long long)ssp.mask,
+ 	    ssp.have_rev ? "" : "(none) ", ssp.rev, (unsigned long long)ssp.frames,
+ 	    (unsigned long long)ssp.answers, (unsigned long long)ssp.unmatched,
+ 	    (unsigned long long)ssp.bad, (unsigned long long)ssp.timeouts,
+-	    (unsigned long long)ssp.spi_to, (unsigned long long)ssp.unparsed);
++	    (unsigned long long)ssp.spi_to, (unsigned long long)ssp.unparsed,
++	    (unsigned long long)ssp.rx_in_wait);
+ 	for (uint32_t t = 0; t < 32; t++) {
+ 		if (ssp.samples[t]) {
+ 			printf("JACKPOTLTE SSP: type %u samples %llu\n", t, (unsigned long long)ssp.samples[t]);
+@@ -789,7 +892,9 @@ a8_ssp_init(void)
  	(void)PE_parse_boot_argn("a8ssp", &on, sizeof(on));
  	/* 0249: a8ssp=3 = a8ssp=1 a8ssp_usi=1 a8ssp_reset=1 in 8 characters (the everyday
  	 * boot-args are near the 607-character limit): the start that worked on 11-29 try 29 */
@@ -136,7 +233,7 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
  		ssp_full = true;
  		on = 1;
  	}
-@@ -832,3 +899,39 @@ a8_ssp_init(void)
+@@ -832,3 +937,39 @@ a8_ssp_init(void)
  		printf("JACKPOTLTE SSP: thread start failed\n");
  	}
  }
