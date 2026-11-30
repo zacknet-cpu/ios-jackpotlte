@@ -1,0 +1,276 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] bifrost: rematerialize constant-offset UBO loads in shaders that would spill (0124)
+
+Metal constant buffers reach panfrost as ordinary UBOs, which are not pushed into FAU (only
+GL's default UBO 0 is pushable, 0104). A filter's weight table is then one LOAD per weight,
+CSE'd to a single load whose value stays in a register until its last use. MPSImage
+k9x9R1X7Yf: 81 weights reused by 7 outputs = 81 live values next to the texels, on the
+G71's 64 registers: 3853 spills, 30 s to compile on a PC, past air_run's 120 s on the phone.
+
+The buffer is read-only for the dispatch, so give every use its own copy of the load (the
+original dominates the user, its constant sources too), when the shader has >= 32
+constant-offset loads with more than one use; at most 16 uses a load, 2048 copies. One copy
+per block was not enough (the pressure is inside the blocks). Copies cost instructions where
+a shader fits anyway (k9x9R4X3Yh +48%), so bifrost_compile_shader_nir first compiles a clone
+without them and stops at the first failed full-register-file allocation (bi_shader_info
+ra_probe, bi_register_allocate); only then does the real compile make them. Runs after the
+last NIR CSE, next to 0120. AIR_BI_NO_REMAT_UBO=1: never; AIR_BI_REMAT_UBO=1: no probe.
+
+Host compile-only sweep (PAN_GPU_ID=6000), MPSImage 1825 functions: same exit codes, spills
+98644 -> 40867, instructions 1002698 -> 876919, non-spilling shaders unchanged (5 get +3
+instructions); k9x9R1X7Yf 3853 -> 768 spills, 30 s -> 1.9 s; k9x9RG1X8Yh 5379 -> 568;
+k9x9R3X5Yh 1510 -> 0; k9x9R2X3Yf 44 -> 0. SceneKit, QuartzCore, CoreImage: identical.
+
+--- a/src/panfrost/compiler/compiler.h
++++ b/src/panfrost/compiler/compiler.h
+@@ -817,6 +817,8 @@
+    unsigned tls_size;
+    unsigned work_reg_count;
+    unsigned push_offset;
++   bool ra_probe;        /* 0124: stop at the first full-file RA failure, no spilling */
++   bool ra_probe_failed; /* 0124: that failure happened (nothing was packed) */
+ };
+ 
+ /* State of index-driven vertex shading for current shader */
+--- a/src/panfrost/compiler/bi_ra.c
++++ b/src/panfrost/compiler/bi_ra.c
+@@ -1109,6 +1109,17 @@
+       }
+    }
+ 
++   /* 0124: a probe only asks whether the whole register file is enough */
++   if (!success && ctx->info.ra_probe) {
++      l = bi_allocate_registers(ctx, &success, true);
++      if (!success) {
++         lcra_free(l);
++         ctx->info.ra_probe_failed = true;
++         return;
++      }
++      ctx->info.work_reg_count = 64;
++   }
++
+    /* Otherwise, use the register file and spill until we succeed */
+    while (!success && ((iter_count--) > 0)) {
+       l = bi_allocate_registers(ctx, &success, true);
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -5254,8 +5254,91 @@
+    return progress;
+ }
+ 
++/* 0124: rematerialize constant-offset UBO loads in shaders that would spill.
++ * Metal constant buffers come out of the AIR frontend as ordinary UBOs, which panfrost does
++ * not push into FAU (only GL's default UBO 0 is pushable, 0104), so a filter's weight table
++ * is one LOAD per weight, CSE'd to a single load whose value then stays in a register until
++ * its last use. MPSImage k9x9R1X7Yf: 81 weights reused by 7 outputs = 81 live values next to
++ * the texels on the G71's 64 registers: 3853 spills, 30 s to compile on a PC, past the
++ * phone's 120 s. The buffer is read-only for the whole dispatch, so a copy of the load can sit
++ * right before every use (the original dominates the user, and its constant sources do too);
++ * the reload is a cached LOAD where a spill is a TLS store plus a fill. One copy per block was
++ * not enough (the pressure is inside the blocks). Copies cost instructions in shaders that
++ * fit anyway (k9x9R4X3Yh +48%), so bifrost_compile_shader_nir first compiles a clone without
++ * them and stops at the first failed full-register-file allocation (ra_probe); only then are
++ * the copies made. Only where a shader has >= 32 such multi-use loads, at most 16 uses a
++ * load and 2048 copies a shader. Runs after the last CSE, like 0120. AIR_BI_NO_REMAT_UBO=1:
++ * never; AIR_BI_REMAT_UBO=1: without the probe. */
++static bool
++bi_remat_ubo_is_const_load(nir_instr *instr)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++   return in->intrinsic == nir_intrinsic_load_ubo && nir_src_is_const(in->src[0]) &&
++          nir_src_is_const(in->src[1]) && in->def.bit_size <= 32 &&
++          list_length(&in->def.uses) > 1;
++}
++
++static bool
++bi_remat_ubo_qualifies(nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      unsigned nload = 0;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (bi_remat_ubo_is_const_load(instr) && ++nload >= 32)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
++static bool
++bi_remat_ubo(nir_shader *nir)
++{
++   if (!bi_remat_ubo_qualifies(nir))
++      return false;
++
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      unsigned budget = 2048, total = 0;
++      bool p = false;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (!bi_remat_ubo_is_const_load(instr))
++               continue;
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            unsigned nuses = list_length(&in->def.uses);
++            if (nuses > 16 || total + nuses > budget)
++               continue;
++            total += nuses;
++            nir_foreach_use_safe(src, &in->def) {
++               nir_instr *user = nir_src_parent_instr(src);
++               if (nir_src_is_if(src) || user->type == nir_instr_type_phi)
++                  continue;
++               nir_intrinsic_instr *copy =
++                  nir_instr_as_intrinsic(nir_instr_clone(nir, instr));
++               nir_instr_insert_before(user, &copy->instr);
++               nir_src_rewrite(src, &copy->def);
++               p = true;
++            }
++            if (list_is_empty(&in->def.uses))
++               nir_instr_remove(instr);   /* every use has its own copy now */
++         }
++      }
++      if (p)
++         nir_metadata_preserve(impl, nir_metadata_control_flow);
++      else
++         nir_metadata_preserve(impl, nir_metadata_all);
++      progress |= p;
++   }
++   return progress;
++}
++
+ static void
+-bi_optimize_nir(nir_shader *nir, unsigned gpu_id, bool is_blend)
++bi_optimize_nir(nir_shader *nir, unsigned gpu_id, bool is_blend, bool remat_ubo)
+ {
+    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
+ 
+@@ -5349,6 +5432,8 @@
+                                nir_move_copies | nir_move_load_ssbo;
+ 
+    NIR_PASS(_, nir, bi_remat_tex);
++   if (remat_ubo)
++      NIR_PASS(_, nir, bi_remat_ubo);
+    NIR_PASS(_, nir, nir_opt_sink, move_all);
+    NIR_PASS(_, nir, nir_opt_move, move_all);
+ 
+@@ -5983,6 +6068,8 @@
+    }
+ 
+    bi_register_allocate(ctx);
++   if (ctx->info.ra_probe_failed)
++      return ctx;   /* 0124: a probe that needs spilling; nothing is packed */
+ 
+    if (likely(optimize))
+       bi_opt_post_ra(ctx);
+@@ -6030,7 +6117,7 @@
+       fflush(stdout);
+    }
+ 
+-   if (!skip_internal &&
++   if (!skip_internal && !ctx->info.ra_probe &&
+        ((bifrost_debug & BIFROST_DBG_SHADERDB) || inputs->debug)) {
+       char *shaderdb;
+ 
+@@ -6052,17 +6139,18 @@
+    return ctx;
+ }
+ 
+-static void
++static bool
+ bi_compile_variant(nir_shader *nir,
+                    const struct panfrost_compile_inputs *inputs,
+                    struct util_dynarray *binary, struct pan_shader_info *info,
+-                   enum bi_idvs_mode idvs)
++                   enum bi_idvs_mode idvs, bool ra_probe)
+ {
+    struct bi_shader_info local_info = {
+       .push = &info->push,
+       .bifrost = &info->bifrost,
+       .tls_size = info->tls_size,
+       .push_offset = info->push.count,
++      .ra_probe = ra_probe,
+    };
+ 
+    unsigned offset = binary->size;
+@@ -6073,7 +6161,7 @@
+     * rasterizer discard.
+     */
+    if ((offset == 0) && (idvs == BI_IDVS_VARYING))
+-      return;
++      return true;
+ 
+    /* Software invariant: Only a secondary shader can appear at a nonzero
+     * offset, to keep the ABI simple. */
+@@ -6081,6 +6169,10 @@
+ 
+    bi_context *ctx =
+       bi_compile_variant_nir(nir, inputs, binary, local_info, idvs);
++   if (ctx->info.ra_probe_failed) {
++      ralloc_free(ctx);
++      return false;   /* 0124 */
++   }
+ 
+    /* A register is preloaded <==> it is live before the first block */
+    bi_block *first_block = list_first_entry(&ctx->blocks, bi_block, link);
+@@ -6141,6 +6233,7 @@
+    }
+ 
+    ralloc_free(ctx);
++   return true;
+ }
+ 
+ /* Decide if Index-Driven Vertex Shading should be used for a given shader */
+@@ -6177,7 +6270,35 @@
+     */
+    NIR_PASS(_, nir, pan_nir_lower_zs_store);
+ 
+-   bi_optimize_nir(nir, inputs->gpu_id, inputs->is_blend);
++   /* 0124: with many multi-use constant UBO loads, compile a clone first and stop at the
++    * first full-register-file allocation that fails; only then copy the loads to their uses
++    * (bi_remat_ubo). Compute and fragment shaders, never blend shaders. */
++   bool remat_ubo = false;
++   bool optimize = !(bifrost_debug & BIFROST_DBG_NOOPT);
++   if (optimize && !inputs->is_blend && !getenv("AIR_BI_NO_REMAT_UBO") &&
++       (gl_shader_stage_is_compute(nir->info.stage) ||
++        nir->info.stage == MESA_SHADER_FRAGMENT)) {
++      if (getenv("AIR_BI_REMAT_UBO")) {
++         remat_ubo = true;
++      } else {
++         nir_shader *probe = nir_shader_clone(NULL, nir);
++         bi_optimize_nir(probe, inputs->gpu_id, false, false);
++         if (bi_remat_ubo_qualifies(probe)) {
++            struct pan_shader_info saved = *info;
++            unsigned size = binary->size;
++
++            info->tls_size = probe->scratch_size;
++            info->vs.idvs = false;
++            pan_nir_collect_varyings(probe, info);
++            remat_ubo = !bi_compile_variant(probe, inputs, binary, info, BI_IDVS_NONE, true);
++            *info = saved;
++            binary->size = size;
++         }
++         ralloc_free(probe);
++      }
++   }
++
++   bi_optimize_nir(nir, inputs->gpu_id, inputs->is_blend, remat_ubo);
+ 
+    info->tls_size = nir->scratch_size;
+    info->vs.idvs = bi_should_idvs(nir, inputs);
+@@ -6185,10 +6306,10 @@
+    pan_nir_collect_varyings(nir, info);
+ 
+    if (info->vs.idvs) {
+-      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_POSITION);
+-      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_VARYING);
++      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_POSITION, false);
++      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_VARYING, false);
+    } else {
+-      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_NONE);
++      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_NONE, false);
+    }
+ 
+    if (gl_shader_stage_is_compute(nir->info.stage)) {
