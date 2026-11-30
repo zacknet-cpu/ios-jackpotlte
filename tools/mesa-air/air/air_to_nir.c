@@ -3743,7 +3743,7 @@ read_linked_modules(struct air_ctx *c)
          return;
       }
       /* plan_globals appends to this compile's scratch / threadgroup / samplers */
-      struct air_module *sm = c->m;
+      const struct air_module *sm = c->m;
       struct air_global_plan *sp = c->global_plan;
       c->m = lm;
       plan_globals(c);
@@ -3855,7 +3855,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
                          "passes %u", lf->base.name, lf->num_args, f->num_args);
             return NULL;
          }
-         struct air_module *sm = c->m;
+         const struct air_module *sm = c->m;
          struct air_global_plan *sp = c->global_plan;
          c->m = c->linked[which].m;
          c->global_plan = c->linked[which].plan;
@@ -5396,7 +5396,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    /* the linked modules' constant tables and static initializers, in the entry
     * point too: their program-scope variables live in the same scratch */
    for (unsigned l = 0; l < c.num_linked && !c.error[0]; l++) {
-      struct air_module *sm = c.m;
+      const struct air_module *sm = c.m;
       struct air_global_plan *sp = c.global_plan;
       c.m = c.linked[l].m;
       c.global_plan = c.linked[l].plan;

@@ -141,7 +141,7 @@ struct air_ctx {
     * scratch offset + 1 -> struct air_init_const (see init_const_*) */
    /* 11-29: linked functions' modules (options->linked), read and planned once */
    struct air_linked_module {
-      struct air_module *m;
+      const struct air_module *m;
       struct air_global_plan *plan;
    } *linked;
    unsigned num_linked;
