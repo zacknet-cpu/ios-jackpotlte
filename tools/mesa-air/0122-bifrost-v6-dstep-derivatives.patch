@@ -1,0 +1,153 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] bifrost: Mali-G71 derivatives with Arm's DSTEP pair instead of CLPER (0122)
+
+CLPER_OLD reads 0 on this G71 r0p0, so every dFdx/dFdy was 0. Arm's own r16p0 compiler
+(libGLES_mali.so of the A530W firmware, run on the PC under qemu with a fake kbase, 11-30)
+never uses CLPER for derivatives: it issues two one-source quad steps, each once on the FMA
+and once on the ADD unit (encodings read from its binaries and its instruction table):
+  x: *0x701760 then +0x3d770      y: +0x3d768 then *0x701778
+and mixes the two results with an fp16 pair its driver pushes in FAU u0 (x: 1,0; y: 0,1 for
+an unflipped target). Its tables name the ops DELTA / DAVG (which is which is not known), so
+they are added here by role as DSTEP_X0/X1/Y0/Y1. bi_emit_derivative emits them on arch 6
+(16-bit through f32, as Arm does); the steps keep helper lanes alive; the ADD steps never
+take the same tuple's FMA result and DSTEP_X0 reads a register (Arm's forms). Knobs:
+AIR_BI_DERIV_CLPER=1 old path, AIR_BI_DERIV_SWAP=1 swap the chains, AIR_BI_DERIV_NEGY=1
+negate dFdy, AIR_BI_DERIV_STAGE1=1 first step only.
+
+--- a/src/panfrost/compiler/bifrost/ISA.xml
++++ b/src/panfrost/compiler/bifrost/ISA.xml
+@@ -1992,6 +1992,17 @@
+     <src start="0" mask="0xfb"/>
+   </ins>
+ 
++  <!-- 0122: Mali-G71 quad derivative steps, as Arm's r16p0 compiler emits them for dFdx/dFdy
++       (Arm's tables name the pair DELTA / DAVG; which is which is not known). x = *DSTEP_X0 then
++       +DSTEP_X1, y = +DSTEP_Y0 then *DSTEP_Y1. Bit 3 kept exactly as Arm sets it. -->
++  <ins name="DSTEP_X0.f32" mask="0x7ffff8" exact="0x701760" unit="fma">
++    <src start="0" mask="0xfb"/>
++  </ins>
++
++  <ins name="DSTEP_Y1.f32" mask="0x7ffff8" exact="0x701778" unit="fma">
++    <src start="0" mask="0xfb"/>
++  </ins>
++
+   <ins name="QUIET.f32" mask="0x7ffff8" exact="0x701970" unit="fma">
+     <src start="0" mask="0xfb"/>
+   </ins>
+@@ -7440,6 +7451,14 @@
+ 
+   <ins name="NOP" mask="0xfffff" exact="0x3d964" dests="0" unit="add"/>
+ 
++  <ins name="DSTEP_X1.f32" mask="0xffff8" exact="0x3d770" unit="add">
++    <src start="0"/>
++  </ins>
++
++  <ins name="DSTEP_Y0.f32" mask="0xffff8" exact="0x3d768" unit="add">
++    <src start="0"/>
++  </ins>
++
+   <ins name="QUIET.f32" mask="0xffff8" exact="0x3d970" unit="add">
+     <src start="0"/>
+   </ins>
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -1851,6 +1851,38 @@
+    }
+ }
+ 
++/* 0122: Mali-G71 (Bifrost v6) derivatives the way Arm's own compiler builds them (r16p0
++ * libGLES_mali.so of the A530W firmware, run under qemu with a fake kbase, 11-30): no CLPER
++ * (CLPER_OLD reads 0 on this r0p0 GPU). Two one-source quad steps, each issued once on the
++ * FMA unit and once on the ADD unit:
++ *    x: t = *DSTEP_X0(v); d = +DSTEP_X1(t)        (0x701760, 0x3d770)
++ *    y: t = +DSTEP_Y0(v); d = *DSTEP_Y1(t)        (0x3d768, 0x701778)
++ * Arm then mixes the two with an fp16 pair its driver pushes in FAU u0 (dFdx = 1*x + 0*y,
++ * dFdy = 0*x + 1*y for an unflipped target: one binary for rotated/flipped surfaces); we
++ * pick the chain directly. 16-bit sources go through f32 like Arm's code. Diagnostic knobs
++ * (environment, e.g. air_run on the phone): AIR_BI_DERIV_CLPER=1 the old CLPER_OLD path,
++ * AIR_BI_DERIV_SWAP=1 swap the chains, AIR_BI_DERIV_NEGY=1 negate dFdy,
++ * AIR_BI_DERIV_STAGE1=1 first step only (to read what one step computes). */
++static bi_index
++bi_v6_deriv_f32(bi_builder *b, bi_index v, unsigned axis)
++{
++   bool y = (axis == 2) != !!bi_redwood_knob("AIR_BI_DERIV_SWAP");
++   bool stage1 = bi_redwood_knob("AIR_BI_DERIV_STAGE1");
++   bi_index d;
++
++   if (y) {
++      bi_index t = bi_dstep_y0_f32(b, v);
++      d = stage1 ? t : bi_dstep_y1_f32(b, t);
++   } else {
++      bi_index t = bi_dstep_x0_f32(b, v);
++      d = stage1 ? t : bi_dstep_x1_f32(b, t);
++   }
++
++   if (axis == 2 && bi_redwood_knob("AIR_BI_DERIV_NEGY"))
++      d = bi_fadd_f32(b, bi_neg(d), bi_negzero());
++   return d;
++}
++
+ static void
+ bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr,
+                    unsigned axis, bool coarse)
+@@ -1859,6 +1891,20 @@
+    bi_index s0 = bi_src_index(&instr->src[0]);
+    unsigned sz = instr->def.bit_size;
+ 
++   if (b->shader->arch == 6 && !bi_redwood_knob("AIR_BI_DERIV_CLPER")) {
++      if (sz == 32) {
++         bi_mov_i32_to(b, dst, bi_v6_deriv_f32(b, s0, axis));
++      } else {
++         assert(sz == 16);
++         bi_index lo = bi_v6_deriv_f32(b, bi_f16_to_f32(b, bi_half(s0, false)), axis);
++         bi_index hi = instr->def.num_components > 1
++                          ? bi_v6_deriv_f32(b, bi_f16_to_f32(b, bi_half(s0, true)), axis)
++                          : lo;
++         bi_v2f32_to_v2f16_to(b, dst, lo, hi);
++      }
++      return;
++   }
++
+    /* If all uses are fabs, the sign of the derivative doesn't matter. This is
+     * inherently based on fine derivatives so we can't do it for coarse.
+     */
+--- a/src/panfrost/compiler/bi_helper_invocations.c
++++ b/src/panfrost/compiler/bi_helper_invocations.c
+@@ -102,6 +102,10 @@
+              (I->va_lod_mode == BI_VA_LOD_MODE_COMPUTED_BIAS);
+    case BI_OPCODE_CLPER_I32:
+    case BI_OPCODE_CLPER_OLD_I32:
++   case BI_OPCODE_DSTEP_X0_F32: /* 0122: the G71's quad derivative steps */
++   case BI_OPCODE_DSTEP_X1_F32:
++   case BI_OPCODE_DSTEP_Y0_F32:
++   case BI_OPCODE_DSTEP_Y1_F32:
+       /* Fragment shaders require helpers to implement derivatives.
+        * Other shader stages don't have helpers at all */
+       return true;
+--- a/src/panfrost/compiler/bifrost/bi_schedule.c
++++ b/src/panfrost/compiler/bifrost/bi_schedule.c
+@@ -654,6 +654,11 @@
+ 
+    case BI_OPCODE_IMULD:
+       return false;
++
++   /* 0122: Arm's compiler always feeds *DSTEP_X0 from a register (the other three steps
++    * do read passthroughs in its code); keep to what was seen */
++   case BI_OPCODE_DSTEP_X0_F32:
++      return false;
+    default:
+       return true;
+    }
+@@ -763,6 +768,12 @@
+    case BI_OPCODE_JUMP:
+       return false;
+ 
++   /* 0122: a quad derivative step on the ADD unit never takes the same tuple's FMA result
++    * (Arm's code feeds it a register or the previous tuple's passthrough, never T) */
++   case BI_OPCODE_DSTEP_X1_F32:
++   case BI_OPCODE_DSTEP_Y0_F32:
++      return false;
++
+    /* Else, just check if we can read any temps */
+    default:
+       return bi_reads_temps(ins, src);

@@ -612,6 +612,7 @@ run_selftest_frag(struct pipe_screen *screen)
                                            st_fmt ? glsl_vec4_type() : glsl_uvec4_type(), "c");
    out->data.location = FRAG_RESULT_DATA0;
    nir_def *v;
+   int deriv_mode = 0;
    bool deriv = !strcmp(selftest, "deriv");
    bool fcoord = !strcmp(selftest, "fragcoord");
    if (fcoord) {
@@ -636,8 +637,27 @@ run_selftest_frag(struct pipe_screen *screen)
       fcv->data.location = SYSTEM_VALUE_FRAG_COORD;
       nir_def *fc = nir_load_var(&b, fcv);
       nir_def *fx = nir_channel(&b, fc, 0), *fy = nir_channel(&b, fc, 1);
-      v = nir_vec4(&b, nir_ddx_fine(&b, fx), nir_ddy_fine(&b, fy),
-                   nir_ddx_fine(&b, nir_fmul(&b, fx, fx)), nir_ddy_coarse(&b, nir_fmul(&b, fy, fy)));
+      /* 11-30 AIR_RUN_ST_DERIV=2|3|4 (Mesa 0122, the G71's DSTEP derivatives): 2 = axes,
+       * ddx(x) ddy(x) ddx(y) ddy(y); 3 = fine/coarse, ddx_fine(x*y) ddy_fine(x*y)
+       * ddx_coarse(x*y) ddy_coarse(x*y); 4 = 16-bit, ddx(x) ddy(y) ddx(x*x) ddy(x*y) in f16 */
+      const char *dvm = getenv("AIR_RUN_ST_DERIV");
+      deriv_mode = dvm ? atoi(dvm) : 1;
+      nir_def *xy = nir_fmul(&b, fx, fy);
+      if (deriv_mode == 2) {
+         v = nir_vec4(&b, nir_ddx(&b, fx), nir_ddy(&b, fx), nir_ddx(&b, fy), nir_ddy(&b, fy));
+      } else if (deriv_mode == 3) {
+         v = nir_vec4(&b, nir_ddx_fine(&b, xy), nir_ddy_fine(&b, xy), nir_ddx_coarse(&b, xy),
+                      nir_ddy_coarse(&b, xy));
+      } else if (deriv_mode == 4) {
+         nir_def *hx = nir_f2f16(&b, fx), *hy = nir_f2f16(&b, fy);
+         v = nir_f2f32(&b, nir_vec4(&b, nir_ddx(&b, hx), nir_ddy(&b, hy),
+                                    nir_ddx(&b, nir_fmul(&b, hx, hx)),
+                                    nir_ddy(&b, nir_fmul(&b, hx, hy))));
+      } else {
+         deriv_mode = 1;
+         v = nir_vec4(&b, nir_ddx_fine(&b, fx), nir_ddy_fine(&b, fy),
+                      nir_ddx_fine(&b, nir_fmul(&b, fx, fx)), nir_ddy_coarse(&b, nir_fmul(&b, fy, fy)));
+      }
    } else {
       nir_def *pos = nir_f2u32(&b, nir_load_frag_coord(&b));
       nir_def *px = nir_iadd(&b, nir_channel(&b, pos, 0), nir_imul_imm(&b, nir_channel(&b, pos, 1), 4));
@@ -719,8 +739,13 @@ run_selftest_frag(struct pipe_screen *screen)
    if (fcoord)
       printf("air_run: selftest fragcoord on %s, per pixel: x y z w\n", screen->get_name(screen));
    else if (deriv)
-      printf("air_run: selftest deriv on %s, per pixel: ddx_fine(x) ddy_fine(y) ddx_fine(x*x) "
-             "ddy_coarse(y*y)\n", screen->get_name(screen));
+      printf("air_run: selftest deriv%s on %s, per pixel: %s\n",
+             deriv_mode == 2 ? "2" : deriv_mode == 3 ? "3" : deriv_mode == 4 ? "4" : "",
+             screen->get_name(screen),
+             deriv_mode == 2 ? "ddx(x) ddy(x) ddx(y) ddy(y)" :
+             deriv_mode == 3 ? "ddx_fine(x*y) ddy_fine(x*y) ddx_coarse(x*y) ddy_coarse(x*y)" :
+             deriv_mode == 4 ? "f16: ddx(x) ddy(y) ddx(x*x) ddy(x*y)" :
+             "ddx_fine(x) ddy_fine(y) ddx_fine(x*x) ddy_coarse(y*y)");
    else
       printf("air_run: selftest frag on %s, per pixel: lane ballot(true) read_inv(px,0) read_inv(px,1)\n",
              screen->get_name(screen));
