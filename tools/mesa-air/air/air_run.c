@@ -582,6 +582,8 @@ unsized_buffer_bytes(void)
  *             [4] elect  [5] ballot(idx odd)  [6] subgroup_size  [7] idx
  *   shuffle:  [0] lane  [1] shuffle(idx, (lane + 1) & 3)  [2] shuffle(idx, 0)  [3..7] idx */
 static const char *selftest;
+static const char *links[8];
+static unsigned num_links;
 static bool finish_or_say_why(struct pipe_screen *screen, struct pipe_context *pipe,
                               const char *what);
 
@@ -603,7 +605,17 @@ run_selftest_frag(struct pipe_screen *screen)
    out->data.location = FRAG_RESULT_DATA0;
    nir_def *v;
    bool deriv = !strcmp(selftest, "deriv");
-   if (deriv) {
+   bool fcoord = !strcmp(selftest, "fragcoord");
+   if (fcoord) {
+      /* 11-29 --selftest fragcoord: no cross-lane op, only the pixel's own position, to tell
+       * whether the selftest draw covers all 16 pixels on the Mali (frag and deriv wrote only
+       * pixel 0 there). Expect (x+0.5, y+0.5, z, w) per pixel. */
+      nir_variable *fcv = nir_variable_create(b.shader, nir_var_system_value,
+                                              glsl_vec4_type(), "frag_coord");
+      fcv->data.location = SYSTEM_VALUE_FRAG_COORD;
+      v = nir_load_var(&b, fcv);
+      deriv = true; /* print as floats */
+   } else if (deriv) {
       /* 11-29 --selftest deriv: fragment derivatives, which Bifrost v6 builds from the
        * same CLPER_OLD the compute selftests saw return 0. The corpus batches cannot see
        * this: their varyings are constant over the quad, so a derivative of 0 is right
@@ -680,7 +692,9 @@ run_selftest_frag(struct pipe_screen *screen)
       fprintf(stderr, "air_run: selftest frag: no read-back\n");
       return 1;
    }
-   if (deriv)
+   if (fcoord)
+      printf("air_run: selftest fragcoord on %s, per pixel: x y z w\n", screen->get_name(screen));
+   else if (deriv)
       printf("air_run: selftest deriv on %s, per pixel: ddx_fine(x) ddy_fine(y) ddx_fine(x*x) "
              "ddy_coarse(y*y)\n", screen->get_name(screen));
    else
@@ -705,7 +719,7 @@ run_selftest_frag(struct pipe_screen *screen)
 static int
 run_selftest(struct pipe_screen *screen)
 {
-   if (!strcmp(selftest, "frag") || !strcmp(selftest, "deriv"))
+   if (!strcmp(selftest, "frag") || !strcmp(selftest, "deriv") || !strcmp(selftest, "fragcoord"))
       return run_selftest_frag(screen);
    const nir_shader_compiler_options *opts =
       screen->get_compiler_options(screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_COMPUTE);
@@ -1243,6 +1257,20 @@ air_sp_scratch_to_array(nir_shader *nir)
                progress = true;
                continue;
             }
+            if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_bit_count &&
+                nir_ssa_alu_instr_src_components(nir_instr_as_alu(instr), 0) &&
+                nir_instr_as_alu(instr)->src[0].src.ssa->bit_size == 64) {
+               /* no 64-bit bit count in TGSI: the two halves' counts added (MPSCore
+                * bitwisePopcount_*64) */
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               b.cursor = nir_before_instr(instr);
+               nir_def *x = nir_ssa_for_alu_src(&b, alu, 0);
+               nir_def *v = nir_iadd(&b, nir_bit_count(&b, nir_unpack_64_2x32_split_x(&b, x)),
+                                     nir_bit_count(&b, nir_unpack_64_2x32_split_y(&b, x)));
+               nir_def_replace(&alu->def, nir_u2uN(&b, v, alu->def.bit_size));
+               progress = true;
+               continue;
+            }
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -1250,6 +1278,37 @@ air_sp_scratch_to_array(nir_shader *nir)
             if (!load && intr->intrinsic != nir_intrinsic_store_scratch)
                continue;
             nir_def *data = load ? &intr->def : intr->src[0].ssa;
+            if (data->bit_size == 64) {
+               /* 64-bit: two words each, low first (MPSCore constant_*64) */
+               if (!arr) {
+                  unsigned words = MAX2(DIV_ROUND_UP(nir->scratch_size, 4), 1);
+                  arr = nir_local_variable_create(impl, glsl_array_type(glsl_uint_type(), words, 4),
+                                                  "air_scratch");
+               }
+               b.cursor = nir_before_instr(instr);
+               nir_def *off = intr->src[load ? 0 : 1].ssa;
+               nir_deref_instr *root = nir_build_deref_var(&b, arr);
+#define SPW(k) nir_build_deref_array(&b, root, nir_ushr_imm(&b, nir_iadd_imm(&b, off, (k)), 2))
+               if (load) {
+                  nir_def *c[NIR_MAX_VEC_COMPONENTS];
+                  for (unsigned i = 0; i < data->num_components; i++)
+                     c[i] = nir_pack_64_2x32_split(&b, nir_load_deref(&b, SPW(8 * i)),
+                                                   nir_load_deref(&b, SPW(8 * i + 4)));
+                  nir_def_replace(&intr->def, nir_vec(&b, c, data->num_components));
+               } else {
+                  unsigned wrmask = nir_intrinsic_write_mask(intr);
+                  for (unsigned i = 0; i < data->num_components; i++)
+                     if (wrmask & (1u << i)) {
+                        nir_def *ch = nir_channel(&b, data, i);
+                        nir_store_deref(&b, SPW(8 * i), nir_unpack_64_2x32_split_x(&b, ch), 1);
+                        nir_store_deref(&b, SPW(8 * i + 4), nir_unpack_64_2x32_split_y(&b, ch), 1);
+                     }
+                  nir_instr_remove(instr);
+               }
+#undef SPW
+               progress = true;
+               continue;
+            }
             if (data->bit_size != 32)
                continue;
             if (!arr) {
@@ -2279,6 +2338,14 @@ main(int argc, char **argv)
          selftest = argv[2];
          argv += 2;
          argc -= 2;
+      } else if (!strcmp(argv[1], "--link") && argc > 2) {
+         /* 11-29: --link LIB.metallib:FUNCTION[=NAME]: FUNCTION of LIB is linked as the
+          * visible function NAME (default FUNCTION), which the shader calls as
+          * NAME.MTL_VISIBLE_FN_REF -- Metal's linkedFunctions / a stitched function */
+         if (num_links < ARRAY_SIZE(links))
+            links[num_links++] = argv[2];
+         argv += 2;
+         argc -= 2;
       } else if (!strcmp(argv[1], "--block") && argc > 2) {
          unsigned x = 0, y = 0, z = 0;
 
@@ -2501,9 +2568,65 @@ main(int argc, char **argv)
       stage_in.index_type = sidx;
       stage_in.index_buffer_index = 15;
    }
+   struct air_linked_function linked[ARRAY_SIZE(links)];
+   unsigned num_linked = 0;
+   for (unsigned l = 0; l < num_links; l++) {
+      char *spec = ralloc_strdup(ctx, links[l]);
+      char *colon = strrchr(spec, ':');
+      if (!colon) {
+         fprintf(stderr, "air_run: --link %s: want LIB:FUNCTION[=NAME]\n", links[l]);
+         return 2;
+      }
+      *colon = 0;
+      char *fname = colon + 1, *alias = strchr(fname, '=');
+      if (alias)
+         *alias++ = 0;
+      FILE *lf = fopen(spec, "rb");
+      if (!lf) {
+         perror(spec);
+         return 1;
+      }
+      fseek(lf, 0, SEEK_END);
+      long lsize = ftell(lf);
+      fseek(lf, 0, SEEK_SET);
+      void *ldata = ralloc_size(ctx, lsize);
+      if (fread(ldata, 1, lsize, lf) != (size_t)lsize) {
+         fclose(lf);
+         fprintf(stderr, "air_run: short read of %s\n", spec);
+         return 1;
+      }
+      fclose(lf);
+      if (lsize < 4 || memcmp(ldata, "MTLB", 4)) {
+         /* a bare bitcode module (a test function written as LLVM IR) */
+         linked[num_linked++] = (struct air_linked_function) {
+            .name = alias ? alias : fname, .function = fname, .bitcode = ldata, .size = lsize,
+         };
+         fprintf(stderr, "air_run: linked %s (bitcode) as %s\n", fname, alias ? alias : fname);
+         continue;
+      }
+      struct air_metallib llib;
+      const char *lerr;
+      if (!air_metallib_parse(ctx, ldata, lsize, &llib, &lerr)) {
+         fprintf(stderr, "air_run: %s: %s\n", spec, lerr);
+         return 1;
+      }
+      unsigned k;
+      for (k = 0; k < llib.num_functions && strcmp(llib.functions[k].name, fname); k++)
+         ;
+      if (k == llib.num_functions) {
+         fprintf(stderr, "air_run: --link: no function %s in %s\n", fname, spec);
+         return 1;
+      }
+      linked[num_linked++] = (struct air_linked_function) {
+         .name = alias ? alias : fname, .function = fname,
+         .bitcode = llib.functions[k].bitcode, .size = llib.functions[k].bitcode_size,
+      };
+      fprintf(stderr, "air_run: linked %s as %s\n", fname, alias ? alias : fname);
+   }
    struct air_to_nir_options air_options = { .constants = fc, .num_constants = num_fc,
                                             .library_wrapper = want_library,
-                                            .stage_in = &stage_in };
+                                            .stage_in = &stage_in,
+                                            .linked = linked, .num_linked = num_linked };
    struct air_shader_info info;
    const char *err;
    nir_shader *fs = air_to_nir(ctx, bitcode, bitcode_size, NULL, &air_options, options,

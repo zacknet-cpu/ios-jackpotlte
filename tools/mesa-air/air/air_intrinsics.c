@@ -271,6 +271,16 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_fsin(&c->b, a[0]);
    } else if (!strcmp(op, "fast_cos") || !strcmp(op, "cos")) {
       r = nir_fcos(&c->b, a[0]);
+   } else if (!strcmp(op, "fast_sinpi") || !strcmp(op, "sinpi") ||
+              !strcmp(op, "fast_cospi") || !strcmp(op, "cospi") ||
+              !strcmp(op, "fast_tanpi") || !strcmp(op, "tanpi")) {
+      /* 11-29 (MPSCore complex ops): f(pi*x), with x first reduced mod 2 so a large x
+       * keeps its fraction: y = 2*fract(x/2) in [0, 2) */
+      nir_def *y = nir_fmul_imm(&c->b, nir_ffract(&c->b, nir_fmul_imm(&c->b, a[0], 0.5)), 2.0);
+      nir_def *py = nir_fmul_imm(&c->b, y, M_PI);
+      r = strstr(op, "sinpi") ? nir_fsin(&c->b, py) :
+          strstr(op, "cospi") ? nir_fcos(&c->b, py) :
+          nir_fdiv(&c->b, nir_fsin(&c->b, py), nir_fcos(&c->b, py));
    } else if (!strcmp(op, "fast_tan") || !strcmp(op, "tan")) {
       r = nir_fdiv(&c->b, nir_fsin(&c->b, a[0]), nir_fcos(&c->b, a[0]));
    } else if (!strcmp(op, "fast_atan2") || !strcmp(op, "atan2")) {
@@ -1181,6 +1191,8 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
    if (!strncmp(name, "llvm.lifetime.", 14))
       return true; /* scope markers: nothing to emit */
+   if (!strcmp(name, "llvm.assume"))
+      return true; /* 11-29: an optimiser hint (MPSCore copyNDArray*), nothing to emit */
    if (!strncmp(name, "llvm.memcpy.", 12)) {
       /* a copy between two of our pointers, of a constant length */
       struct air_val *dst = air_get(c, in->operands[1]);
@@ -1811,8 +1823,11 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * and every call in the corpus passes 1. What else it can be is not known
     * from the data, so anything else is refused rather than assumed.
     */
-   if (t.depth) {
-      /* a query (get_num_mip_levels_depth_*) carries no selector at all: depth */
+   /* 11-29: the queries (get_width/height/array_size/num_mip_levels_depth_*) carry no
+    * selector: their declaration is (texture, i32 lod), as for a colour texture, and
+    * SceneKit's SampleShadowCascade asks get_width_depth_2d_array(tex, 0) -- lod 0,
+    * which was read as aspect 0 and refused */
+   if (t.depth && strcmp(t.op, "get")) {
       uint64_t plane = 1;
       if (arg < in->num_operands && !tex_flag(c, in, arg, &plane))
          return false;
@@ -2130,6 +2145,42 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!strncmp(name, "llvm.", 5))
       return llvm_op(c, in, name);
 
+   /* 11-29: a texture or sampler CHOSEN at run time (SceneKit deferredShadow*: the
+    * shadow sampler is `select %reverseZ, ord_z, rev_z`). A texture instruction
+    * takes one handle, so the call is translated once per choice and the results
+    * selected on the condition. Both run; neither has side effects (samples, reads
+    * and queries only -- writes and atomics are refused below). */
+   if (!strncmp(name, "air.", 4)) {
+      for (unsigned i = 1; i < in->num_operands; i++) {
+         struct air_val *v = air_get(c, in->operands[i]);
+         if (!v || v->kind != AIR_VAL_PTR_SELECT)
+            continue;
+         struct air_val *a = v->elems[0], *b = v->elems[1];
+         bool handles = a && b && a->kind == AIR_VAL_PTR && b->kind == AIR_VAL_PTR &&
+                        a->ptr.class == b->ptr.class &&
+                        (a->ptr.class == AIR_PTR_SAMPLER || a->ptr.class == AIR_PTR_TEXTURE);
+         if (!handles)
+            break;
+         if (strstr(name, "write") || strstr(name, "atomic") || strstr(name, "fence"))
+            return air_error(c, "intrinsic: %s on a texture chosen at run time", name);
+         struct air_val *r[2];
+         for (unsigned k = 0; k < 2; k++) {
+            air_set(c, in->operands[i], v->elems[k]);
+            if (!air_translate_call(c, in, name))
+               return false;
+            r[k] = in->base.type->kind == AIR_TYPE_VOID ? NULL : air_get(c, &in->base);
+         }
+         air_set(c, in->operands[i], v);
+         if (r[0]) {
+            struct air_val *res = air_select_vals(c, v->def, r[0], r[1]);
+            if (!res)
+               return false;
+            air_set(c, &in->base, res);
+         }
+         return true;
+      }
+   }
+
    if (strncmp(name, "air.", 4))
       return air_call_in_module(c, in, name);
 
@@ -2147,6 +2198,12 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   /* 11-29: air.is_uniform.T(x) feeds llvm.assume (MPSCore copyNDArray*): a promise
+    * from the compiler, not a question for the hardware */
+   if (!strcmp(n.part[0], "is_uniform")) {
+      air_set(c, &in->base, air_val_ssa(c, nir_imm_true(&c->b)));
+      return true;
+   }
 
    bool handled = false;
    /* before math_op, which resolves every argument as a number: these take a

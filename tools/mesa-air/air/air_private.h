@@ -132,6 +132,24 @@ struct air_ctx {
    struct hash_table *ptr_slots;
    /* 11-29: integers made by ptrtoint, to the resolution they came from */
    struct hash_table *ptr_addrs;
+   /* 11-29, library wrapper only: pointers loaded out of the harness-supplied
+    * argument memory (MPSCore _MPSKernelInOut: array_ref<device T*>) are answered
+    * with a fresh device buffer each. lazy_bindings: the SSBO bindings whose
+    * pointer loads are answered so (bit n = binding n); lazy_next: the next
+    * binding to hand out (0: off); lazy_ptrs: (binding, offset) -> the answer */
+   /* 11-29: constants the static initializers store to program-scope variables:
+    * scratch offset + 1 -> struct air_init_const (see init_const_*) */
+   /* 11-29: linked functions' modules (options->linked), read and planned once */
+   struct air_linked_module {
+      struct air_module *m;
+      struct air_global_plan *plan;
+   } *linked;
+   unsigned num_linked;
+   bool in_static_init;
+   struct hash_table *init_consts;
+   uint32_t lazy_bindings;
+   unsigned lazy_next;
+   struct hash_table *lazy_ptrs;
    /* air_block * -> nir_block * */
    struct hash_table *blocks;
    /* a cursor in each block, before its terminator, where phi stores go */
@@ -225,6 +243,8 @@ bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
 
 /* value bookkeeping */
 struct air_val *air_val_ssa(struct air_ctx *c, nir_def *def);
+struct air_val *air_select_vals(struct air_ctx *c, nir_def *cond, struct air_val *a,
+                                struct air_val *b);
 struct air_val *air_val_ptr(struct air_ctx *c, struct air_ptr ptr);
 struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
 void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);

@@ -393,6 +393,22 @@ struct air_to_nir_options {
    /* The compute pipeline's stage-input descriptor, or NULL: a kernel with a
     * `[[stage_in]]` argument is then refused by name. Appended. */
    const struct air_stage_in *stage_in;
+
+   /* 11-29: functions linked at pipeline creation (Metal's MTLLinkedFunctions, and
+    * the functions a stitching graph names). A call of `NAME.MTL_VISIBLE_FN_REF`
+    * (declared in section air.externally_defined, named by
+    * air.visible_function_reference) is translated as a call of the linked
+    * function whose .name is NAME: .function in the module .bitcode (NULL: NAME
+    * itself). Its module's globals and static initializers come with it. Appended. */
+   const struct air_linked_function *linked;
+   unsigned num_linked;
+};
+
+struct air_linked_function {
+   const char *name;
+   const char *function;
+   const void *bitcode;
+   size_t size;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may
