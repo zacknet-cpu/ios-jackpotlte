@@ -135,7 +135,7 @@ diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
 diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:48:06.264679268 -0500
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:52:47.637209194 -0500
-@@ -915,3 +915,353 @@
+@@ -915,3 +915,363 @@
  	registerService();
  	return made != 0;
  }
@@ -457,9 +457,19 @@ diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cp
 +		IOLog("SWEET SENSORS: the sensor hub is not running (state %d); no services\n", a8_ssp_state());
 +		return;
 +	}
++	/* a8ssphidm: which of the table's services to publish (bit i = kSweetSensors[i]). Default 0x17
++	 * = all but the ambient light sensor: try 32 published it and backboardd crashed in a loop
++	 * ("-[NSNull applyUIMode:]") from the first display-off on. a8ssphidm=0x1f publishes it again. */
++	uint32_t pick = 0x17;
++
++	(void)PE_parse_boot_argn("a8ssphidm", &pick, sizeof(pick));
 +	for (unsigned i = 0; i < SWEET_SENSOR_COUNT; i++) {
 +		SweetHIDSensor *s;
 +
++		if (!(pick & (1u << i))) {
++			IOLog("SWEET SENSORS: %s: left out (a8ssphidm 0x%x)\n", kSweetSensors[i].product, pick);
++			continue;
++		}
 +		if (!(mask & (1ULL << kSweetSensors[i].sspType))) {
 +			IOLog("SWEET SENSORS: %s: not in the hub's sensor mask 0x%llx\n", kSweetSensors[i].product,
 +			    (unsigned long long)mask);
