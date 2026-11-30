@@ -6,6 +6,7 @@ a8ssphid=1 in the same boot-line length) or always (a8ssphid=2). Default: nothin
 published, the hub driver behaves as in 0249.
 0251e (11-30): the proximity service publishes Placement = 1 (backboardd ignores a 0xff00/8 service
 without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); setProperties logs every key.
+0251f (11-30, try 35): proximity runs while backboardd's DetectionMode is not 0 (its discrete wrapper sets no ReportInterval); each near/far change is logged.
 
 --- a/bsd/dev/jackpotlte_ssp.c
 +++ b/bsd/dev/jackpotlte_ssp.c
@@ -149,7 +150,7 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
 +}
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
-@@ -915,3 +915,395 @@ SweetThermal::start(IOService *provider)
+@@ -915,3 +915,414 @@ SweetThermal::start(IOService *provider)
  	registerService();
  	return made != 0;
  }
@@ -269,6 +270,15 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
 +{
 +	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
 +	OSNumber *num = dict ? OSDynamicCast(OSNumber, dict->getObject("ReportInterval")) : NULL;
++	/* 0251f: backboardd's discrete proximity wrapper never sets a ReportInterval; it sets
++	 * DetectionMode (0 off, 1 passive, 2 active, 3 pocket, 4 monitoring, 5 passive pocket,
++	 * seen on try 35). Run the proximity sensor while the mode is not 0. */
++	OSNumber *dm = dict ? OSDynamicCast(OSNumber, dict->getObject("DetectionMode")) : NULL;
++	if (dm != NULL && kSweetSensors[fIndex].event == kIOHIDEventTypeProximity && fMode == 1) {
++		uint32_t mode = dm->unsigned32BitValue();
++		a8_ssp_want(kSweetSensors[fIndex].sspType, mode ? kSweetSensors[fIndex].defaultMs : 0);
++		IOLog("SWEET SENSORS: Proximity: DetectionMode %u -> %s\n", mode, mode ? "on" : "off");
++	}
 +
 +	/* 0251e: say what the event system / backboardd sets (numbers; other values by name only) */
 +	if (dict != NULL) {
@@ -370,6 +380,16 @@ without it, and that nil wrapper was try 32's "-[NSNull applyUIMode:]" loop); se
 +	if (me->fCount++ == 0) {
 +		IOLog("SWEET SENSORS: %s: first sample %d %d %d\n", kSweetSensors[me->fIndex].product,
 +		    me->fV[0], me->fV[1], me->fV[2]);
++	}
++	if (type == 8) {
++		/* 0251f: say each near/far change (one proximity service, so one static) */
++		static int last_near = -1;
++		int near = me->fV[0] != 0;
++		if (near != last_near) {
++			IOLog("SWEET SENSORS: Proximity: %s (raw %d %d)\n", near ? "near" : "far",
++			    me->fV[0], me->fV[1]);
++			last_near = near;
++		}
 +	}
 +	me->dispatchEvent(ev);
 +	ev->release();
