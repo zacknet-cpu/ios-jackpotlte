@@ -1,0 +1,137 @@
+JackpotlteMetal: log MTLLinkedFunctions and stitched-library graphs (P13 function stitching L2).
+
+MPS builds its MTLFunctionStitchingGraphs at run time (none is in any corpus file), so the frontend's
+L2 needs what MPS really asks for on the phone. Every compute pipeline's linkedFunctions are logged
+(functions / private / binary names, group count) and -newLibraryWithStitchedDescriptor: (both forms)
+logs each graph -- name, nodes with their arguments (graph inputs in<i>, earlier nodes n<k>:<name>),
+control dependencies, output node, attribute count -- under the STITCH category, then fails with that
+reason instead of reaching _MTLDevice's compiler path. Read through -respondsToSelector: only.
+
+--- a/redwoodmetal.m
++++ b/redwoodmetal.m
+@@ -4106,8 +4106,125 @@
+ 
+ /* One place where a function becomes a pipeline, so that the three entry points above
+  * cannot drift apart. */
++/*
++ * jackpotlte 0005 (P13 function stitching L2, research\p13-phase2\function-stitching.md): MPS builds
++ * its MTLFunctionStitchingGraphs at run time, so the graphs exist only on the phone. Log them --
++ * and every pipeline's MTLLinkedFunctions -- before anything translates them: the frontend's L2 is
++ * written against what MPS really asks for. A stitched library still fails (with that reason).
++ * Everything is read through -respondsToSelector:, so an object of an unexpected class is named,
++ * not sent a message it does not answer.
++ */
++static NSString *
++rw_names(id list)
++{
++	if (list == nil || ![list respondsToSelector:@selector(count)]) {
++		return @"-";
++	}
++	NSMutableArray *names = [NSMutableArray array];
++	for (id f in list) {
++		[names addObject:[f respondsToSelector:@selector(name)] ? ([f name] ?: @"?")
++							       : NSStringFromClass([f class])];
++	}
++	return [names componentsJoinedByString:@","];
++}
++
++static void
++rw_log_linked(id descriptor)
++{
++	if (descriptor == nil || ![descriptor respondsToSelector:@selector(linkedFunctions)]) {
++		return;
++	}
++	id linked = [descriptor performSelector:@selector(linkedFunctions)];
++	if (linked == nil) {
++		return;
++	}
++	id fns = [linked respondsToSelector:@selector(functions)] ? [linked performSelector:@selector(functions)] : nil;
++	id priv = [linked respondsToSelector:@selector(privateFunctions)]
++		      ? [linked performSelector:@selector(privateFunctions)] : nil;
++	id bin = [linked respondsToSelector:@selector(binaryFunctions)]
++		     ? [linked performSelector:@selector(binaryFunctions)] : nil;
++	id groups = [linked respondsToSelector:@selector(groups)] ? [linked performSelector:@selector(groups)] : nil;
++	if ([fns count] == 0 && [priv count] == 0 && [bin count] == 0 && [groups count] == 0) {
++		return;
++	}
++	m2m_log('I', "STITCH", "linked functions: functions [%s] private [%s] binary [%s] groups %lu",
++		[rw_names(fns) UTF8String], [rw_names(priv) UTF8String], [rw_names(bin) UTF8String],
++		(unsigned long)[groups count]);
++}
++
++/* one node's arguments: in<i> for a graph input, n<k>:<name> for node k of the graph */
++static NSString *
++rw_stitch_args(id node, NSArray *nodes)
++{
++	if (![node respondsToSelector:@selector(arguments)]) {
++		return @"?";
++	}
++	NSMutableArray *out = [NSMutableArray array];
++	for (id a in [node performSelector:@selector(arguments)]) {
++		if ([a respondsToSelector:@selector(argumentIndex)]) {
++			NSUInteger i = ((NSUInteger (*)(id, SEL))objc_msgSend)(a, @selector(argumentIndex));
++			[out addObject:[NSString stringWithFormat:@"in%lu", (unsigned long)i]];
++		} else {
++			NSUInteger k = [nodes indexOfObjectIdenticalTo:a];
++			NSString *nm = [a respondsToSelector:@selector(name)] ? [a name] : NSStringFromClass([a class]);
++			[out addObject:k == NSNotFound ? [NSString stringWithFormat:@"out:%@", nm]
++						       : [NSString stringWithFormat:@"n%lu:%@", (unsigned long)k, nm]];
++		}
++	}
++	return [out componentsJoinedByString:@","];
++}
++
++static NSString *
++rw_log_stitched(id descriptor)
++{
++	id fns = [descriptor respondsToSelector:@selector(functions)] ? [descriptor performSelector:@selector(functions)] : nil;
++	id graphs = [descriptor respondsToSelector:@selector(functionGraphs)]
++			? [descriptor performSelector:@selector(functionGraphs)] : nil;
++	m2m_log('I', "STITCH", "stitched library: %lu graphs over functions [%s]",
++		(unsigned long)[graphs count], [rw_names(fns) UTF8String]);
++	unsigned g = 0;
++	for (id graph in graphs) {
++		NSArray *nodes = [graph respondsToSelector:@selector(nodes)] ? [graph performSelector:@selector(nodes)] : @[];
++		id outn = [graph respondsToSelector:@selector(outputNode)] ? [graph performSelector:@selector(outputNode)] : nil;
++		id attrs = [graph respondsToSelector:@selector(attributes)] ? [graph performSelector:@selector(attributes)] : nil;
++		NSString *gname = [graph respondsToSelector:@selector(functionName)]
++				      ? [graph performSelector:@selector(functionName)] : @"?";
++		m2m_log('I', "STITCH", "graph %u %s: %lu nodes, output %s(%s), attributes %lu", g,
++			[gname UTF8String], (unsigned long)[nodes count],
++			outn ? [([outn respondsToSelector:@selector(name)] ? [outn name] : @"?") UTF8String] : "-",
++			outn ? [rw_stitch_args(outn, nodes) UTF8String] : "", (unsigned long)[attrs count]);
++		unsigned k = 0;
++		for (id n in nodes) {
++			id deps = [n respondsToSelector:@selector(controlDependencies)]
++				      ? [n performSelector:@selector(controlDependencies)] : nil;
++			m2m_log('I', "STITCH", "graph %u node %u %s(%s)%s", g, k,
++				[([n respondsToSelector:@selector(name)] ? [n name] : NSStringFromClass([n class])) UTF8String],
++				[rw_stitch_args(n, nodes) UTF8String], [deps count] ? " +control deps" : "");
++			k++;
++		}
++		g++;
++	}
++	return @"a stitched library (MTLFunctionStitchingGraph) is not translated yet; its graphs "
++	       @"were logged (STITCH)";
++}
++
++- (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error
++{
++	return [self fail:error with:rw_log_stitched(descriptor)];
++}
++
++- (void)newLibraryWithStitchedDescriptor:(id)descriptor completionHandler:(void (^)(id, NSError *))handler
++{
++	NSError *error = nil;
++	id lib = [self newLibraryWithStitchedDescriptor:descriptor error:&error];
++	if (handler != nil) {
++		handler(lib, error);
++	}
++}
++
+ - (id)pipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
+ {
++	rw_log_linked(descriptor);
+ 	static SEL bitcode;
+ 
+ 	if (bitcode == NULL) {
