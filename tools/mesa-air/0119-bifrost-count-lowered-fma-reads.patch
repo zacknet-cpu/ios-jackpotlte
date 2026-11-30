@@ -1,0 +1,53 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] bifrost: count the register reads of a lowered FMA half (0119)
+
+bi_take_instr lowers +ATOM_RETURN / +ATOM1_RETURN / +CUBEFACE / +SEG_ADD / DTSEL pseudo-ops
+into an FMA + ADD pair at scheduling time, but returns the new FMA instruction without adding
+its sources to the tuple's read set. *ATOM_C reads address lo, address hi and rbase (rbase is
+a staging read only for +ATOM_CX), so the tuple reads 3 registers while prev_reads says 2;
+the predecessor (scheduled later, backwards) then writes 2 registers and bi_assign_slots
+asserts "!now->regs.slot23.slot2" (cannot read 3 and write 2).
+
+Found with MPSImage image_*_normalized_histogram_local_atomics_2x2 (A8 P13 corpus): all four
+compile after this.
+
+--- a/src/panfrost/compiler/bifrost/bi_schedule.c	2026-11-30 00:10:19.707299598 -0500
++++ b/src/panfrost/compiler/bifrost/bi_schedule.c	2026-11-30 00:10:19.712027698 -0500
+@@ -1259,16 +1259,32 @@
+               struct bi_clause_state *clause, struct bi_tuple_state *tuple,
+               uint64_t live_after_temp, bool fma)
+ {
++   bi_instr *lowered = NULL;
++
+    if (tuple->add && tuple->add->op == BI_OPCODE_CUBEFACE)
+-      return bi_lower_cubeface(ctx, clause, tuple);
++      lowered = bi_lower_cubeface(ctx, clause, tuple);
+    else if (tuple->add && tuple->add->op == BI_OPCODE_ATOM_RETURN_I32)
+-      return bi_lower_atom_c(ctx, clause, tuple);
++      lowered = bi_lower_atom_c(ctx, clause, tuple);
+    else if (tuple->add && tuple->add->op == BI_OPCODE_ATOM1_RETURN_I32)
+-      return bi_lower_atom_c1(ctx, clause, tuple);
++      lowered = bi_lower_atom_c1(ctx, clause, tuple);
+    else if (tuple->add && tuple->add->op == BI_OPCODE_SEG_ADD_I64)
+-      return bi_lower_seg_add(ctx, clause, tuple);
++      lowered = bi_lower_seg_add(ctx, clause, tuple);
+    else if (tuple->add && tuple->add->table)
+-      return bi_lower_dtsel(ctx, clause, tuple);
++      lowered = bi_lower_dtsel(ctx, clause, tuple);
++
++   if (lowered) {
++      /* 0119: the FMA half of a split pseudo-op (e.g. *ATOM_C reads address lo, address hi
++       * AND rbase, which the +ATOM_RETURN pseudo counted as a staging read) reads the
++       * register file too. Count its reads, or the predecessor tuple (scheduled after
++       * this one, since we go backwards) may write two registers while this tuple reads
++       * three: bi_assign_slots asserts "cannot read 3 and write 2". */
++      bi_foreach_src(lowered, s) {
++         if (bi_tuple_is_new_src(lowered, &tuple->reg, s) &&
++             tuple->reg.nr_reads < ARRAY_SIZE(tuple->reg.reads))
++            tuple->reg.reads[tuple->reg.nr_reads++] = lowered->src[s];
++      }
++      return lowered;
++   }
+ 
+    /* TODO: Optimize these moves */
+    if (!fma && tuple->nr_prev_reads > 3) {
