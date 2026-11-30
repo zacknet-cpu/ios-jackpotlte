@@ -1,0 +1,143 @@
+0252 (P10 audio, research\p10-audio-bringup.md section 6): `audio probe` console command -- a
+read-only survey of the speaker path's clocks, power and pins (no register writes). Tier 0 reads
+only always-on blocks (PMU, CMU_PERI, PERI GPIO); tier 1 (CMU_DISPAUD, DISPAUD GPIO) only when the
+PMU says DISPAUD is powered; tier 2 (ABOX IP + SYSMMU, I2C3 controller) only on an explicit
+`audio probe abox` / `audio probe i2c` with DISPAUD powered. Works without a8audio=1.
+
+--- a/bsd/dev/a8_audio.c
++++ b/bsd/dev/a8_audio.c
+@@ -199,6 +199,119 @@ a8_audio_init(void)
+ }
+ 
+ /* the console's "audio" */
++/*
++ * 0252 (P10 audio, research\p10-audio-bringup.md section 6): `audio probe` -- a READ-ONLY survey of
++ * what S-Boot left on for the speaker path. No register is ever written. Reads are tiered so that
++ * no block is touched whose power domain is off (an unpowered/unclocked Exynos block can stall the
++ * bus instead of faulting, so "fault-safe" here means: check first, then read):
++ *   tier 0 (always-on blocks): PMU (DISPAUD power status, ABOX CA7 config/status/option, pad
++ *          retention), CMU_PERI I2C3 gate/Q-channel words, PERI GPIO gpp3 (I2C3 pins);
++ *   tier 1 (only when PMU DISPAUD_STATUS reads 0xF = powered): CMU_DISPAUD (PLL_AUD CON0-3, AUDIF
++ *          and UAIF0/2/3 dividers/muxes, ABOX gates and Q-channels), DISPAUD GPIO gpb2 (UAIF3 pins);
++ *   tier 2 (only on `audio probe abox` / `audio probe i2c`, and only with DISPAUD powered): the ABOX
++ *          IP and its SYSMMU, or the I2C3 controller -- left to a person who has read tier 1's gate
++ *          words (the plan's step 7 condition), never automatic.
++ * Addresses: Samsung's exynos7885 DTS/CMU sources (research\p10-audio-bringup.md); none is in the
++ * forbidden 0x10800000-0x10afffff window (checked below anyway).
++ */
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++static vm_offset_t
++a8aud_page(uint64_t pa)
++{
++	static struct { uint64_t pa; vm_offset_t va; } cache[24];
++	static unsigned n;
++	uint64_t page = pa & ~0xfffULL;
++
++	for (unsigned i = 0; i < n; i++) {
++		if (cache[i].pa == page) {
++			return cache[i].va;
++		}
++	}
++	if (n == sizeof(cache) / sizeof(cache[0])) {
++		return 0;
++	}
++	cache[n].pa = page;
++	cache[n].va = ml_io_map((vm_offset_t)page, 0x1000);
++	return cache[n++].va;
++}
++
++/* prints and returns the first word; count words from pa, 4 bytes apart (same page only) */
++static uint32_t
++a8aud_read(const char *what, uint64_t pa, unsigned count)
++{
++	uint32_t first = 0;
++	vm_offset_t va;
++
++	if (pa >= 0x10800000ULL && pa < 0x10b00000ULL) {
++		printf("A8 AUDIO PROBE: %s 0x%llx is in the forbidden window: not read\n", what, pa);
++		return 0;
++	}
++	if (((pa & 0xfffULL) + 4ULL * count) > 0x1000ULL || (va = a8aud_page(pa)) == 0) {
++		printf("A8 AUDIO PROBE: %s 0x%llx: not mapped\n", what, pa);
++		return 0;
++	}
++	printf("A8 AUDIO PROBE: %-14s 0x%llx:", what, pa);
++	for (unsigned i = 0; i < count; i++) {
++		uint32_t v = *(volatile uint32_t *)(va + (pa & 0xfffULL) + 4 * i);
++		if (i == 0) {
++			first = v;
++		}
++		printf(" %08x", v);
++	}
++	printf("\n");
++	return first;
++}
++
++static void
++a8_audio_probe(const char *args)
++{
++	uint32_t dispaud;
++	bool abox = strncmp(args, "abox", 4) == 0, i2c = strncmp(args, "i2c", 3) == 0;
++
++	printf("A8 AUDIO PROBE: read-only survey (no writes); tier 0\n");
++	dispaud = a8aud_read("DISPAUD_STAT", 0x11c84024ULL, 1);
++	a8aud_read("ABOX_CA7_CFG", 0x11c82520ULL, 3);
++	a8aud_read("PAD_RET_ABOX", 0x11c81308ULL, 1);
++	a8aud_read("PMU_11c83048", 0x11c83048ULL, 1);
++	a8aud_read("PERI_I2C3_GAT", 0x10012044ULL, 1);
++	a8aud_read("PERI_I2C3_QCH", 0x10013024ULL, 1);
++	a8aud_read("GPP3_CON..DRV", 0x139b0080ULL, 4);
++	if ((dispaud & 0xf) != 0xf) {
++		printf("A8 AUDIO PROBE: DISPAUD not powered (0x%x): tier 1 and 2 not read\n", dispaud);
++		return;
++	}
++	printf("A8 AUDIO PROBE: tier 1 (DISPAUD powered)\n");
++	a8aud_read("PLL_AUD_LOCK", 0x14800000ULL, 1);
++	a8aud_read("PLL_AUD_CON0-3", 0x14800160ULL, 4);
++	a8aud_read("MUX_AUDIF", 0x14801800ULL, 1);
++	a8aud_read("MUX_UAIF", 0x1480181cULL, 3);
++	a8aud_read("DIV_UAIF", 0x1480100cULL, 3);
++	a8aud_read("GAT_ABOX", 0x14802008ULL, 8);
++	a8aud_read("GAT_ABOX_c0", 0x148020c0ULL, 2);
++	a8aud_read("GAT_ABOX_d0", 0x148020d0ULL, 1);
++	a8aud_read("QCH_DISPAUD", 0x14803000ULL, 20);
++	a8aud_read("GPB2_CON..DRV", 0x148f0040ULL, 4);
++	if (abox) {
++		printf("A8 AUDIO PROBE: tier 2 ABOX (asked for)\n");
++		a8aud_read("ABOX_IP_VER", 0x14a50000ULL, 2);
++		a8aud_read("ABOX_SYSPOWER", 0x14a50010ULL, 2);
++		a8aud_read("ABOX_ROUTE", 0x14a50040ULL, 3);
++		a8aud_read("ABOX_SPUS", 0x14a50200ULL, 2);
++		a8aud_read("ABOX_UAIF0-3", 0x14a50500ULL, 16);
++		a8aud_read("ABOX_TIMER0", 0x14a50604ULL, 1);
++		a8aud_read("ABOX_CA7_PC", 0x14a52c3cULL, 1);
++		a8aud_read("SYSMMU_ABOX", 0x14a30000ULL, 4);
++		a8aud_read("SYSMMU_VER", 0x14a30034ULL, 1);
++	} else if (i2c) {
++		printf("A8 AUDIO PROBE: tier 2 I2C3 (asked for)\n");
++		a8aud_read("I2C3_CON..LC", 0x13860000ULL, 5);
++	} else {
++		printf("A8 AUDIO PROBE: tier 2 (ABOX IP, I2C3) only on `audio probe abox` / `audio probe i2c`, "
++		    "after the gate words above show them clocked\n");
++	}
++}
++
+ void
+ a8_audio_command(const char *args)
+ {
+@@ -209,6 +322,14 @@ a8_audio_command(const char *args)
+ 	while (*args == ' ') {
+ 		args++;
+ 	}
++	if (strncmp(args, "probe", 5) == 0) {
++		args += 5;
++		while (*args == ' ') {
++			args++;
++		}
++		a8_audio_probe(args);
++		return;
++	}
+ 	if (!a8aud.ready) {
+ 		printf("A8 AUDIO: off (boot-arg a8audio=1)\n");
+ 		return;
