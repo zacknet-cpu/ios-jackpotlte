@@ -1956,6 +1956,35 @@ sampler_for_slot(const struct air_shader_info *info, unsigned idx, bool unnormal
    };
 }
 
+/* 11-30: air.is_null_texture_* reads a word of bound slots (bit n = texture/image slot n)
+ * from constant buffer info->null_query_ubo - 1 (air_intrinsics.c null_texture_query).
+ * libredwoodair binds it per draw/dispatch (air_metal.c); air_run never did, so on the Mali
+ * such a shader read through an unbound UBO descriptor -- address 0, an MMU read fault at
+ * VA 0 and a job that never ends (MPSImage mps_stgf_* "HANG") -- while softpipe read 0,
+ * "nothing bound". air_run binds every texture and image the shader declares, so all of
+ * their bits are set. The word stays in static storage: Panfrost reads a user buffer at
+ * draw time, not here. */
+static void
+bind_null_query_word(struct pipe_context *pipe, enum pipe_shader_type stage,
+                     const struct air_shader_info *info)
+{
+   static uint32_t word[PIPE_SHADER_TYPES][4];
+
+   if (!info->null_query_ubo)
+      return;
+   word[stage][0] = 0;
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      if ((r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE) && r->index < 32)
+         word[stage][0] |= 1u << r->index;
+   }
+   pipe->set_constant_buffer(pipe, stage, info->null_query_ubo - 1, false,
+                             &(struct pipe_constant_buffer){ .user_buffer = word[stage],
+                                                             .buffer_size = sizeof(word[stage]) });
+   printf("air_run: is_null_texture word 0x%x in constant buffer %u\n", word[stage][0],
+          info->null_query_ubo - 1);
+}
+
 static int
 dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
                 nir_shader *cs, const char *name, const char *how)
@@ -2188,6 +2217,7 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
       pipe->set_sampler_views(pipe, PIPE_SHADER_COMPUTE, 0, num_tex, 0, false, views);
    }
 
+   bind_null_query_word(pipe, PIPE_SHADER_COMPUTE, info);
    void *cso = pipe->create_compute_state(pipe, &(struct pipe_compute_state){
       .ir_type = PIPE_SHADER_IR_NIR, .prog = cs,
       .static_shared_mem = cs->info.shared_size });
@@ -3222,6 +3252,7 @@ main(int argc, char **argv)
       }
       pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, 0, num_tex, 0, false, views);
       pipe->bind_sampler_states(pipe, PIPE_SHADER_FRAGMENT, 0, num_tex, samplers);
+      bind_null_query_word(pipe, PIPE_SHADER_FRAGMENT, &info);
 
       float want[4];
       texel_value(0, TEX_X, TEX_Y, tex_z, want);
