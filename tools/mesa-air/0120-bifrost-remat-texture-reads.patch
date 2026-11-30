@@ -1,0 +1,104 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] bifrost: rematerialize 32-bit texture reads in texture-heavy blocks (0120)
+
+Apple's image kernels issue all texture reads of a filter footprint first and then run the
+sums (MPSImage k9x9*: 110 TEXC of a 10x11 footprint, six 81-tap FMA chains). Every texel then
+stays live until its last use: >= 110 values for the G71's 64 registers. The pre-RA pressure
+scheduler keeps the order and RA spilled 6816 times (15290 instructions, ~10 s to compile on
+a PC, past air_run's 120 s limit on the phone, where these showed up as GPU-ERR).
+
+In a block with >= 32 texture reads, give each use of a 32-bit tex/txl/txf result its own
+copy of the read right before it (same block; not phis or ifs) and drop the original, for
+reads with at most 12 uses, growing the block to at most 8x its reads (1024 max). Runs
+after the last NIR CSE. k9x9R2X3Yf: 2994 instructions, 44 spills, 1.6 s. 16-bit results are
+left alone (copies did not help the k9x9*Yh variants; their pressure is elsewhere).
+
+--- a/src/panfrost/compiler/bifrost_compile.c	2026-11-30 00:19:08.579087833 -0500
++++ b/src/panfrost/compiler/bifrost_compile.c	2026-11-30 00:37:15.490769541 -0500
+@@ -5112,6 +5112,78 @@
+    return true;
+ }
+ 
++/* 0120: rematerialize texture reads in texture-heavy blocks. Apple's shaders (MPSImage k9x9*:
++ * 110 TEXC reads of a 10x11 footprint feeding six 81-tap sums one after another) keep each
++ * texel live until its last use; Apple GPUs have the registers, the G71 has 64, and the RA
++ * spilled ~7000 times (15k instructions, ~10 s to compile on a PC, >120 s on the phone).
++ * A texture read is cheap to repeat (cached) where a spill is a TLS round trip, so in a block
++ * with many reads give every use after the first its own copy right before it. Runs after the
++ * last CSE (which would merge the copies again). */
++static bool
++bi_remat_tex_block(nir_builder *b, nir_block *block)
++{
++   unsigned ntex = 0;
++   nir_foreach_instr(instr, block) {
++      if (instr->type == nir_instr_type_tex)
++         ntex++;
++   }
++   if (ntex < 32)
++      return false;
++
++   /* Budget: a read used many times stays one read (copies would not shrink its range
++    * much and the TEXC count explodes), and the block grows to at most 8x its reads,
++    * 1024 at most. Tuned on k9x9R2X3Yf: 6816 -> 44 spills. */
++   unsigned budget = MIN2(8 * ntex, 1024);
++   unsigned total = ntex;
++   bool progress = false;
++   nir_foreach_instr_safe(instr, block) {
++      if (instr->type != nir_instr_type_tex)
++         continue;
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      if (tex->op != nir_texop_txl && tex->op != nir_texop_txf &&
++          tex->op != nir_texop_tex)
++         continue;
++      if (tex->def.bit_size != 32)
++         continue;   /* 16-bit results: copies made k9x9*Yh worse (pressure is elsewhere) */
++      unsigned nuses = list_length(&tex->def.uses);
++      if (nuses <= 1 || nuses > 12 || total + nuses - 1 > budget)
++         continue;
++      total += nuses - 1;
++
++      nir_foreach_use_safe(src, &tex->def) {
++         nir_instr *user = nir_src_parent_instr(src);
++         if (nir_src_is_if(src) || user->block != block ||
++             user->type == nir_instr_type_phi)
++            continue;
++         nir_tex_instr *copy = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
++         nir_instr_insert_before(user, &copy->instr);
++         nir_src_rewrite(src, &copy->def);
++         progress = true;
++      }
++      if (list_is_empty(&tex->def.uses))
++         nir_instr_remove(instr);   /* every use has its own copy now */
++   }
++   return progress;
++}
++
++static bool
++bi_remat_tex(nir_shader *nir)
++{
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_builder b = nir_builder_create(impl);
++      bool p = false;
++      nir_foreach_block(block, impl)
++         p |= bi_remat_tex_block(&b, block);
++      if (p)
++         nir_metadata_preserve(impl, nir_metadata_control_flow);
++      else
++         nir_metadata_preserve(impl, nir_metadata_all);
++      progress |= p;
++   }
++   return progress;
++}
++
+ static void
+ bi_optimize_nir(nir_shader *nir, unsigned gpu_id, bool is_blend)
+ {
+@@ -5206,6 +5278,7 @@
+                                nir_move_load_input | nir_move_comparisons |
+                                nir_move_copies | nir_move_load_ssbo;
+ 
++   NIR_PASS(_, nir, bi_remat_tex);
+    NIR_PASS(_, nir, nir_opt_sink, move_all);
+    NIR_PASS(_, nir, nir_opt_move, move_all);
+ 
