@@ -1,0 +1,481 @@
+0251 (P12b step 3): HID services for the sensor hub -- accelerometer 0xff00/3, gyroscope
+0xff00/9, compass 0xff00/10, ambient light 0xff00/4, proximity 0xff00/8 (SweetHID.cpp
+SweetSensors / SweetHIDSensor), fed by a listener per sensor type in jackpotlte_ssp.c; a
+sensor runs while a client has set a ReportInterval (a8ssphid=1) or always (a8ssphid=2).
+Default a8ssphid=0: nothing published, the hub driver behaves as in 0249.
+
+diff -ruN a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
+--- a/bsd/dev/jackpotlte_ssp.c	2026-11-29 20:48:06.263349868 -0500
++++ b/bsd/dev/jackpotlte_ssp.c	2026-11-29 20:48:34.258331511 -0500
+@@ -28,6 +28,17 @@
+ void a8_ssp_init(void);
+ void a8_ssp_command(const char *args);
+ 
++/* 0251 (P12b step 3): the HID services in SweetHID.cpp (accelerometer, gyro, compass, light,
++ * proximity) take samples through a listener per sensor type and say which sensors they want
++ * at which period; the SSP thread turns the wishes into CMD_ADD / CMD_REMOVE (the only thread
++ * that talks SPI) and sends them again after an MCU RESET. */
++typedef void (*a8_ssp_listener_t)(void *ctx, uint32_t type, const uint8_t *sample, uint32_t size,
++    uint32_t dt_us);
++int a8_ssp_listen(uint32_t type, a8_ssp_listener_t fn, void *ctx);
++void a8_ssp_want(uint32_t type, uint32_t ms);
++int a8_ssp_state(void);
++uint64_t a8_ssp_mask(void);
++
+ /* Windows (all outside 0x10800000-0x10afffff) */
+ #define SSP_SPI_PA      0x13980000u     /* SPI4 (USI2_CH0) */
+ #define SSP_TOP_PA      0x139b0000u     /* pin controller TOP */
+@@ -110,6 +121,14 @@
+ 
+ static int ssp_sleep_ev;
+ 
++/* 0251: listeners and wished-for periods (ms, 0 = off) per sensor type */
++static struct {
++	a8_ssp_listener_t fn;
++	void            *ctx;
++} ssp_listen[32];
++static volatile uint32_t ssp_want_ms[32];
++static uint32_t ssp_have_ms[32];        /* what the MCU was last told; SSP thread only */
++
+ static void
+ ssp_sleep_ms(uint32_t ms)
+ {
+@@ -370,6 +389,9 @@
+ 				uint32_t dt = u32at(s + sz);
+ 
+ 				ssp.samples[type]++;
++				if (ssp_listen[type].fn != NULL) {
++					ssp_listen[type].fn(ssp_listen[type].ctx, type, s, sz, dt);
++				}
+ 				if (ssp.print_type == type && ssp.print_left > 0) {
+ 					ssp.print_left--;
+ 					ssp_print_sample(type, s, dt);
+@@ -615,11 +637,29 @@
+ 			ssp_sleep_ms(100);
+ 			ssp.state = ssp_start() ? 3 : 4;
+ 			printf("JACKPOTLTE SSP: after the MCU's RESET: %s\n", ssp.state == 3 ? "running" : "no answer");
++			/* 0251: the MCU forgot every sensor: tell it again below */
++			memset(ssp_have_ms, 0, sizeof(ssp_have_ms));
+ 		}
+ 		if (r != 0 && ssp.state == 3) {
+ 			ssp_request(r - 1u, ssp.req_type, ssp.req_ms);
+ 		}
+ 		ssp.req = 0;
++		/* 0251: the HID services' wishes, one change per pass */
++		for (uint32_t t = 0; t < 32 && ssp.state == 3; t++) {
++			uint32_t w = ssp_want_ms[t];
++
++			if (w == ssp_have_ms[t]) {
++				continue;
++			}
++			if (ssp_have_ms[t] != 0) {
++				ssp_request(CMD_REMOVE, t, 0);
++			}
++			if (w != 0) {
++				ssp_request(CMD_ADD, t, w);
++			}
++			ssp_have_ms[t] = w;
++			break;
++		}
+ 		for (int i = 0; i < 8 && ssp_rx(); i++) {
+ 			/* bounded burst */
+ 		}
+@@ -832,3 +872,39 @@
+ 		printf("JACKPOTLTE SSP: thread start failed\n");
+ 	}
+ }
++
++/* ---- 0251: for the HID services ---- */
++int
++a8_ssp_listen(uint32_t type, a8_ssp_listener_t fn, void *ctx)
++{
++	if (type >= 32 || ssp_sample_size[type] == 0) {
++		return -1;
++	}
++	ssp_listen[type].ctx = ctx;
++	__atomic_store_n(&ssp_listen[type].fn, fn, __ATOMIC_RELEASE);
++	return 0;
++}
++
++void
++a8_ssp_want(uint32_t type, uint32_t ms)
++{
++	if (type >= 32) {
++		return;
++	}
++	if (ms > 60000) {
++		ms = 60000;
++	}
++	__atomic_store_n(&ssp_want_ms[type], ms, __ATOMIC_RELEASE);
++}
++
++int
++a8_ssp_state(void)
++{
++	return ssp.state;
++}
++
++uint64_t
++a8_ssp_mask(void)
++{
++	return ssp.have_mask ? ssp.mask : 0;
++}
+diff -ruN a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:48:06.264679268 -0500
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp	2026-11-29 20:50:23.784613140 -0500
+@@ -915,3 +915,340 @@
+ 	registerService();
+ 	return made != 0;
+ }
++
++/*
++ * 0251 (P12b step 3): HID services for the sensor hub (bsd/dev/jackpotlte_ssp.c), the four
++ * Apple vendor-page services CoreMotion, backboardd and CoreBrightness look for
++ * (research\p12b-sensors-plan.md sec 4, p12b-4c-event-fields.md):
++ *   accelerometer 0xff00/3  Accelerometer (13), g, iOS sign (face up z = -1 g)
++ *   gyroscope     0xff00/9  Gyro (20), rad/s
++ *   compass       0xff00/10 Compass (21), microtesla
++ *   ambient light 0xff00/4  AmbientLightSensor (12), level = lux, colour space 1,
++ *                           illuminance 0xC000B (lux), colour temperature 0xC000A (K)
++ *   proximity     0xff00/8  Proximity (14), mask kIOHIDProximityDetectionReceiver when near
++ * Boot-arg a8ssphid: 0 (default) none; 1 publish, a sensor runs while a client has set a
++ * ReportInterval on its service (CoreMotion does when it starts updates; 0 stops it);
++ * 2 publish and run every sensor at its default period (a test without clients).
++ * Needs the hub running (a8ssp=3); the services wait for it.
++ */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(JACKPOTLTE)
++extern "C" {
++typedef void (*a8_ssp_listener_t)(void *ctx, uint32_t type, const uint8_t *sample, uint32_t size,
++    uint32_t dt_us);
++int a8_ssp_listen(uint32_t type, a8_ssp_listener_t fn, void *ctx);
++void a8_ssp_want(uint32_t type, uint32_t ms);
++int a8_ssp_state(void);
++uint64_t a8_ssp_mask(void);
++}
++
++struct SweetSensorDesc {
++	const char      *product;
++	uint32_t        sspType;        /* the hub's sensor type */
++	UInt32          usage;          /* page 0xff00 */
++	IOHIDEventType  event;
++	uint32_t        defaultMs;
++};
++static const SweetSensorDesc kSweetSensors[] = {
++	{ "Accelerometer", 1, 3, kIOHIDEventTypeAccelerometer, 10 },
++	{ "Gyroscope", 4, 9, kIOHIDEventTypeGyro, 10 },
++	{ "Compass", 2, 10, kIOHIDEventTypeCompass, 20 },
++	{ "Ambient Light Sensor", 5, 4, kIOHIDEventTypeAmbientLightSensor, 200 },
++	{ "Proximity", 8, 8, kIOHIDEventTypeProximity, 100 },
++};
++#define SWEET_SENSOR_COUNT ((unsigned int)(sizeof(kSweetSensors) / sizeof(kSweetSensors[0])))
++
++static int16_t
++sweet_s16(const uint8_t *p)
++{
++	return (int16_t)(uint16_t)(p[0] | (p[1] << 8));
++}
++
++static uint32_t
++sweet_u32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++class SweetHIDSensor : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDSensor);
++public:
++	void setSensor(unsigned index, int mode) { fIndex = index; fMode = mode; }
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = NULL,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	static void sample(void *ctx, uint32_t type, const uint8_t *s, uint32_t size, uint32_t dt);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff00; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kSweetSensors[fIndex].usage; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE
++	{
++		return OSString::withCString(kSweetSensors[fIndex].product);
++	}
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return fIntervalUs; }
++private:
++	IOHIDEvent *makeEvent(uint64_t ts);
++	unsigned fIndex;
++	int fMode;
++	volatile UInt32 fIntervalUs;
++	volatile bool fHave;
++	int32_t fV[4];                  /* the last sample in the event's units, see makeEvent */
++	uint64_t fCount;
++};
++OSDefineMetaClassAndStructors(SweetHIDSensor, IOHIDEventService);
++
++bool
++SweetHIDSensor::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	fIntervalUs = kSweetSensors[fIndex].defaultMs * 1000;
++	if (a8_ssp_listen(kSweetSensors[fIndex].sspType, &SweetHIDSensor::sample, this) != 0) {
++		IOLog("SWEET SENSORS: %s: the hub driver has no sample size for type %u\n",
++		    kSweetSensors[fIndex].product, kSweetSensors[fIndex].sspType);
++		return false;
++	}
++	if (fMode == 2) {
++		a8_ssp_want(kSweetSensors[fIndex].sspType, kSweetSensors[fIndex].defaultMs);
++	}
++	return true;
++}
++
++/* ReportInterval (us) from the event system / CoreMotion: run the sensor at that period, 0 stops */
++IOReturn
++SweetHIDSensor::setProperties(OSObject *properties)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++	OSNumber *num = dict ? OSDynamicCast(OSNumber, dict->getObject("ReportInterval")) : NULL;
++
++	if (num != NULL) {
++		uint64_t us = num->unsigned64BitValue();
++		uint64_t msl = us / 1000;
++		uint32_t ms;
++
++		if (msl < 5) {
++			msl = 5;               /* the hub's fastest useful period */
++		}
++		if (msl > 60000) {
++			msl = 60000;
++		}
++		ms = us == 0 ? 0 : (uint32_t)msl;
++		if (us != 0) {
++			fIntervalUs = (UInt32)(us > 60000000ULL ? 60000000ULL : us);
++		}
++		if (fMode == 1) {
++			a8_ssp_want(kSweetSensors[fIndex].sspType, ms);
++		}
++		IOLog("SWEET SENSORS: %s: ReportInterval %llu us -> %s\n", kSweetSensors[fIndex].product,
++		    (unsigned long long)us, fMode == 1 ? (ms ? "on" : "off") : "(a8ssphid=2: always on)");
++	}
++	return IOHIDEventService::setProperties(properties);
++}
++
++/* raw hub sample -> event units: g / rad/s / uT as 16.16, lux + kelvin, near flag */
++void
++SweetHIDSensor::sample(void *ctx, uint32_t type, const uint8_t *s, uint32_t size, uint32_t dt)
++{
++	SweetHIDSensor *me = (SweetHIDSensor *)ctx;
++	IOHIDEvent *ev;
++	(void)dt;
++
++	switch (type) {
++	case 1:         /* accelerometer: 4096 / g (1 g on z flat), Android sign -> iOS: negate */
++		if (size < 6) {
++			return;
++		}
++		for (int i = 0; i < 3; i++) {
++			me->fV[i] = -(int32_t)sweet_s16(s + 2 * i) * 16;        /* 65536 / 4096 */
++		}
++		break;
++	case 4:         /* gyroscope: 16.4 / (deg/s) (2000 dps range) -> rad/s */
++		if (size < 6) {
++			return;
++		}
++		for (int i = 0; i < 3; i++) {
++			me->fV[i] = (int32_t)((int64_t)sweet_s16(s + 2 * i) * 69745 / 1000);
++		}
++		break;
++	case 2:         /* compass: 0.15 uT per count (AK09916-class; unverified on this board) */
++		if (size < 6) {
++			return;
++		}
++		for (int i = 0; i < 3; i++) {
++			me->fV[i] = (int32_t)((int64_t)sweet_s16(s + 2 * i) * 9830);
++		}
++		break;
++	case 5:         /* light: lux u32, colour temperature s32 */
++		if (size < 8) {
++			return;
++		}
++		me->fV[0] = (int32_t)(sweet_u32(s) > 0x7fffffffU ? 0x7fffffffU : sweet_u32(s));
++		me->fV[1] = (int32_t)sweet_u32(s + 4);
++		break;
++	case 8:         /* proximity: state (nonzero = near), raw */
++		if (size < 2) {
++			return;
++		}
++		me->fV[0] = s[0];
++		me->fV[1] = s[1];
++		break;
++	default:
++		return;
++	}
++	me->fHave = true;
++	ev = me->makeEvent(mach_absolute_time());
++	if (ev == NULL) {
++		return;
++	}
++	if (me->fCount++ == 0) {
++		IOLog("SWEET SENSORS: %s: first sample %d %d %d\n", kSweetSensors[me->fIndex].product,
++		    me->fV[0], me->fV[1], me->fV[2]);
++	}
++	me->dispatchEvent(ev);
++	ev->release();
++}
++
++IOHIDEvent *
++SweetHIDSensor::makeEvent(uint64_t ts)
++{
++	IOHIDEvent *ev = NULL;
++
++	switch (kSweetSensors[fIndex].event) {
++	case kIOHIDEventTypeAccelerometer:
++		ev = IOHIDEvent::accelerometerEvent(ts, fV[0], fV[1], fV[2]);
++		break;
++	case kIOHIDEventTypeGyro:
++		ev = IOHIDEvent::gyroEvent(ts, fV[0], fV[1], fV[2]);
++		break;
++	case kIOHIDEventTypeCompass:
++		ev = IOHIDEvent::compassEvent(ts, fV[0], fV[1], fV[2]);
++		break;
++	case kIOHIDEventTypeAmbientLightSensor:
++		ev = IOHIDEvent::ambientLightSensorEvent(ts, (UInt32)fV[0], (IOHIDEventColorSpace)1,
++		    (IOHIDDouble)0, (IOHIDDouble)0, (IOHIDDouble)0, 0);
++		if (ev != NULL) {
++			ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorIlluminance, (IOHIDDouble)fV[0], 0);
++			ev->setDoubleValue(kIOHIDEventFieldAmbientLightSensorColorTemperature,
++			    (IOHIDDouble)fV[1], 0);
++		}
++		break;
++	case kIOHIDEventTypeProximity:
++		ev = IOHIDEvent::proximityEvent(ts, fV[0] ? kIOHIDProximityDetectionReceiver : 0,
++		    (UInt32)fV[1]);
++		break;
++	default:
++		break;
++	}
++	return ev;
++}
++
++/* a polled client gets the last sample */
++IOHIDEvent *
++SweetHIDSensor::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused,
++    IOOptionBits options __unused)
++{
++	if (type != kSweetSensors[fIndex].event || !fHave) {
++		return NULL;
++	}
++	return makeEvent(mach_absolute_time());
++}
++
++/* The root: publishes the sensor services when a8ssphid is 1 or 2 and the hub runs. */
++class SweetSensors : public IOService {
++	OSDeclareDefaultStructors(SweetSensors);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++private:
++	static void publishThread(void *arg, wait_result_t w);
++	void publish();
++	OSArray *fServices;
++	int fMode;
++};
++OSDefineMetaClassAndStructors(SweetSensors, IOService);
++
++bool
++SweetSensors::start(IOService *provider)
++{
++	thread_t t;
++
++	fMode = 0;
++	(void)PE_parse_boot_argn("a8ssphid", &fMode, sizeof(fMode));
++	if (fMode != 1 && fMode != 2) {
++		IOLog("SWEET SENSORS: off (a8ssphid=1 publishes accelerometer, gyro, compass, light and "
++		    "proximity HID services; needs a8ssp=3)\n");
++		return false;
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fServices = OSArray::withCapacity(SWEET_SENSOR_COUNT);
++	if (!fServices) {
++		return false;
++	}
++	retain();
++	/* the hub starts ~2 s after boot (its thread sleeps, resets the MCU, waits for it):
++	 * publish from a thread that waits for it, not from start */
++	if (kernel_thread_start(&SweetSensors::publishThread, this, &t) != KERN_SUCCESS) {
++		release();
++		return false;
++	}
++	thread_deallocate(t);
++	registerService();
++	return true;
++}
++
++void
++SweetSensors::publishThread(void *arg, wait_result_t w __unused)
++{
++	SweetSensors *me = (SweetSensors *)arg;
++
++	for (int i = 0; i < 300 && a8_ssp_state() != 3; i++) {     /* up to 30 s */
++		IOSleep(100);
++	}
++	me->publish();
++	me->release();
++}
++
++void
++SweetSensors::publish()
++{
++	uint64_t mask = a8_ssp_mask();
++	unsigned made = 0;
++
++	if (a8_ssp_state() != 3) {
++		IOLog("SWEET SENSORS: the sensor hub is not running (state %d); no services\n", a8_ssp_state());
++		return;
++	}
++	for (unsigned i = 0; i < SWEET_SENSOR_COUNT; i++) {
++		SweetHIDSensor *s;
++
++		if (!(mask & (1ULL << kSweetSensors[i].sspType))) {
++			IOLog("SWEET SENSORS: %s: not in the hub's sensor mask 0x%llx\n", kSweetSensors[i].product,
++			    (unsigned long long)mask);
++			continue;
++		}
++		s = OSTypeAlloc(SweetHIDSensor);
++		if (!s) {
++			break;
++		}
++		s->setSensor(i, fMode);
++		if (!s->init() || !s->attach(this)) {
++			s->release();
++			continue;
++		}
++		if (!s->start(this)) {
++			s->detach(this);
++			s->release();
++			continue;
++		}
++		s->registerService();
++		fServices->setObject(s);
++		s->release();
++		made++;
++	}
++	IOLog("SWEET SENSORS: %u of %u sensor services published (0xff00/3,9,10,4,8), mode %d (%s)\n",
++	    made, SWEET_SENSOR_COUNT, fMode, fMode == 2 ? "all running" : "on demand");
++}
++#endif /* JACKPOTLTE */
++
+diff -ruN a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp	2026-11-29 20:48:34.238067513 -0500
++++ b/iokit/KernelConfigTables.cpp	2026-11-29 20:50:23.784395940 -0500
+@@ -99,6 +99,11 @@
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetThermal;"
+     "   },"
++    "   {"                                       /* 0251: a8ssphid=1|2 (class only on jackpotlte) */
++    "     'IOClass'         = SweetSensors;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetSensors;"
++    "   },"
+ #if !defined(ARM64_BOARD_CONFIG_A5XELTE) || 1  /* S8: MAX77865 */
+     "   {"
+     "     'IOClass'         = SweetBattery;"
