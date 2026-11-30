@@ -1059,6 +1059,60 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return true;
    }
 
+   /* 11-30 (MPSImage MIBox_*_Scan, new_distance_transform_*, screenTelemetry): the rest of the
+    * SIMD-group vocabulary. Over the group this implementation has (one lane on the G71 after
+    * Mesa 0116, which rewrites these for one lane): broadcast = read_invocation, reductions =
+    * nir_reduce, prefix sums/products = nir_exclusive/inclusive_scan. The element type comes
+    * from the name: .f / .s / .u (air.simd_min.f32, air.simd_broadcast.s.i16). */
+   if (!strcmp(op, "simd_broadcast")) {
+      nir_def *lane = in->num_operands > 2 ? air_get_ssa(c, in->operands[2]) : NULL;
+      if (!lane)
+         return false;
+      air_set(c, &in->base,
+              air_val_ssa(c, nir_read_invocation(&c->b, a0, nir_u2u32(&c->b, lane))));
+      return true;
+   }
+   {
+      bool fl = false, sg = false;
+      for (unsigned i = 1; i < n->num; i++) {
+         if (n->part[i][0] == 'f' || (n->part[i][0] == 'v' && strchr(n->part[i], 'f')))
+            fl = true;
+         if (!strcmp(n->part[i], "s"))
+            sg = true;
+      }
+      nir_op rop = nir_num_opcodes;
+      int scan = 0;   /* 0 reduce, 1 exclusive, 2 inclusive */
+      const char *o = op + 5;   /* after "simd_" */
+      if (!strncmp(o, "prefix_exclusive_", 17)) {
+         scan = 1;
+         o += 17;
+      } else if (!strncmp(o, "prefix_inclusive_", 17)) {
+         scan = 2;
+         o += 17;
+      }
+      if (!strcmp(o, "min"))
+         rop = fl ? nir_op_fmin : sg ? nir_op_imin : nir_op_umin;
+      else if (!strcmp(o, "max"))
+         rop = fl ? nir_op_fmax : sg ? nir_op_imax : nir_op_umax;
+      else if (!strcmp(o, "product"))
+         rop = fl ? nir_op_fmul : nir_op_imul;
+      else if (!strcmp(o, "and"))
+         rop = nir_op_iand;
+      else if (!strcmp(o, "or"))
+         rop = nir_op_ior;
+      else if (!strcmp(o, "xor"))
+         rop = nir_op_ixor;
+      else if (!strcmp(o, "sum") && scan)
+         rop = fl ? nir_op_fadd : nir_op_iadd;
+      if (rop != nir_num_opcodes && a0) {
+         nir_def *r = scan == 1 ? nir_exclusive_scan(&c->b, a0, .reduction_op = rop)
+                    : scan == 2 ? nir_inclusive_scan(&c->b, a0, .reduction_op = rop)
+                                : nir_reduce(&c->b, a0, .reduction_op = rop);
+         air_set(c, &in->base, air_val_ssa(c, r));
+         return true;
+      }
+   }
+
    if (!strcmp(op, "simd_broadcast_first")) {
       air_note(c, "air.%s reads the first active lane of the SIMD group this "
                   "implementation has, which is not Metal's 32 lanes; the value is "
@@ -2198,6 +2252,13 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   /* 11-30: air.fence_texture_* (Metal's texture.fence(): this thread's writes to the texture
+    * are seen by its later reads; MPSImage canny_terminate_edges) -- an image memory barrier */
+   if (!strncmp(n.part[0], "fence_texture", 13)) {
+      nir_barrier(&c->b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_INVOCATION,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_image);
+      return true;
+   }
    /* 11-29: air.is_uniform.T(x) feeds llvm.assume (MPSCore copyNDArray*): a promise
     * from the compiler, not a question for the hardware */
    if (!strcmp(n.part[0], "is_uniform")) {
