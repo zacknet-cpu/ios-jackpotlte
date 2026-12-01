@@ -1,0 +1,38 @@
+0272: bluetoothd gets BT_CHIP=ACI BT (a8bt=1; a8btchip=0 leaves it out): its controller singleton (dispatch_once at
+0x10029abe8) takes the chip type from BT_CHIP or from MobileGestalt device-type checks this phone fails, so it
+stayed NULL and bluetoothd died at 0x100274ec4 (NULL+0x260) on tries 32 and 27.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 0da23f7..1063e75 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6135,6 +6135,29 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+ 		printf("A8 BT: bluetoothd += %s\n", var);
++		/*
++		 * 0272: bluetoothd's controller singleton is made in a dispatch_once
++		 * (bluetoothd 0x10029abe8) that takes the chip type from BT_CHIP ("ACI BT"
++		 * -> type 2000) or else from MobileGestalt device-type checks, none of which
++		 * this phone passes: the singleton stayed NULL and bluetoothd died reading
++		 * NULL+0x260 at 0x100274ec4 (tries 32 and 27). a8btchip=0 leaves it out.
++		 */
++		int chip = 1;
++		(void)PE_parse_boot_argn("a8btchip", &chip, sizeof(chip));
++		if (chip != 0) {
++			strlcpy(var, "BT_CHIP=ACI BT", sizeof(var));
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(var), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++			printf("A8 BT: bluetoothd += %s\n", var);
++		}
+ 	}
+ #endif /* JACKPOTLTE */
+ 
