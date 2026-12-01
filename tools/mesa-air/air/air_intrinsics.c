@@ -2202,6 +2202,18 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
 
 /* -- the dispatcher ----------------------------------------------------- */
 
+/* a texture or sampler handle, or a run-time choice between such (nested allowed) */
+static bool
+handle_choice(const struct air_val *v)
+{
+   if (!v)
+      return false;
+   if (v->kind == AIR_VAL_PTR)
+      return v->ptr.class == AIR_PTR_SAMPLER || v->ptr.class == AIR_PTR_TEXTURE;
+   return v->kind == AIR_VAL_PTR_SELECT && v->num_elems == 2 && handle_choice(v->elems[0]) &&
+          handle_choice(v->elems[1]);
+}
+
 bool
 air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
@@ -2219,12 +2231,29 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
          if (!v || v->kind != AIR_VAL_PTR_SELECT)
             continue;
          struct air_val *a = v->elems[0], *b = v->elems[1];
-         bool handles = a && b && a->kind == AIR_VAL_PTR && b->kind == AIR_VAL_PTR &&
-                        a->ptr.class == b->ptr.class &&
-                        (a->ptr.class == AIR_PTR_SAMPLER || a->ptr.class == AIR_PTR_TEXTURE);
+         /* 12-01: a choice of choices too (an array_ref<texture> at a run-time index) */
+         bool handles = handle_choice(a) && handle_choice(b);
          if (!handles)
             break;
-         if (strstr(name, "write") || strstr(name, "atomic") || strstr(name, "fence"))
+         if (strstr(name, "atomic"))
+            return air_error(c, "intrinsic: %s on a texture chosen at run time", name);
+         if (in->base.type->kind == AIR_TYPE_VOID) {
+            /* 12-01: a write or fence on a chosen texture (MPSImage copyMatrixToImageBatch*):
+             * a side effect, so only the chosen side may run -- an if/else, not both */
+            nir_block *ba, *bb, *bj;
+            air_choice_split(c, v->def, &ba, &bb, &bj);   /* unstructured CFG here */
+            air_set(c, in->operands[i], a);
+            bool ok = air_translate_call(c, in, name);
+            nir_goto(&c->b, bj);
+            c->b.cursor = nir_after_block(bb);
+            air_set(c, in->operands[i], b);
+            ok = ok && air_translate_call(c, in, name);
+            nir_goto(&c->b, bj);
+            c->b.cursor = nir_after_block(bj);
+            air_set(c, in->operands[i], v);
+            return ok;
+         }
+         if (strstr(name, "write") || strstr(name, "fence"))
             return air_error(c, "intrinsic: %s on a texture chosen at run time", name);
          struct air_val *r[2];
          for (unsigned k = 0; k < 2; k++) {

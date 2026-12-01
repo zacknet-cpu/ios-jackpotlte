@@ -45,6 +45,7 @@ struct air_ptr {
    bool is_image;                    /* a texture the shader writes: an image, not a view */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+   unsigned count;                   /* 12-01: textures from .binding on (array_ref<texture>); 0/1 = one */
 };
 
 enum air_val_kind {
@@ -275,5 +276,9 @@ struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes
 bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name);
 /* a call of a function defined in this module, folded in by nir_inline_functions */
 bool air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *name);
+
+/* 12-01: a side-effecting run-time choice, unstructured (air_to_nir.c) */
+nir_block *air_new_block(struct air_ctx *c);
+void air_choice_split(struct air_ctx *c, nir_def *cond, nir_block **a, nir_block **b, nir_block **j);
 
 #endif /* AIR_PRIVATE_H */

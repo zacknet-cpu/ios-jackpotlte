@@ -227,6 +227,13 @@ same_val(const struct air_val *a, const struct air_val *b)
 struct ptr_slot {
    struct air_val *v;
    bool answered, conflict;
+   /* 12-01: every DIFFERENT pointer stored to the slot (up to 8), and a private 32-bit
+    * word (shadow, scratch byte offset) that each store also writes its pointer's number
+    * to. A load of a slot that saw one pointer is that pointer, as before; of one that saw
+    * several, the run-time choice keyed by the shadow word (MPSCore copyNDArray*: a
+    * private struct field set to one buffer or another on two paths). */
+   struct air_val *vals[8];
+   unsigned nvals, shadow;
 };
 
 static bool
@@ -240,20 +247,43 @@ ptr_slot_store(struct air_ctx *c, const struct air_val *p, struct air_val *v, bo
    *handled = true;
    void *key = (void *)(uintptr_t)(off + 1);
    struct hash_entry *e = _mesa_hash_table_search(c->ptr_slots, key);
+   struct ptr_slot *s;
    if (!e) {
-      struct ptr_slot *s = rzalloc(c->mem_ctx, struct ptr_slot);
+      s = rzalloc(c->mem_ctx, struct ptr_slot);
       s->v = v;
+      c->scratch_size = ALIGN_POT(c->scratch_size, 4);
+      s->shadow = c->scratch_size;
+      c->scratch_size += 4;
       _mesa_hash_table_insert(c->ptr_slots, key, s);
-      return true;
+   } else {
+      s = e->data;
    }
-   struct ptr_slot *s = e->data;
-   if (same_val(s->v, v))
-      return true;
-   if (s->answered)
-      return air_error(c, "instruction: a second, different pointer stored to private "
-                          "byte %u after a load of it was answered", (unsigned)off);
-   s->conflict = true;
+   unsigned k;
+   for (k = 0; k < s->nvals && !same_val(s->vals[k], v); k++)
+      ;
+   if (k == s->nvals) {
+      if (s->nvals == ARRAY_SIZE(s->vals)) {
+         s->conflict = true;   /* more than 8 different pointers: a load refuses */
+         return true;
+      }
+      s->vals[s->nvals++] = v;
+   }
+   nir_store_scratch(&c->b, nir_imm_int(&c->b, (int)k), nir_imm_int(&c->b, (int)s->shadow),
+                     .align_mul = 4, .write_mask = 0x1);
    return true;
+}
+
+/* the slot's pointer: the one stored, or the choice among those stored, by the shadow word */
+static struct air_val *
+ptr_slot_value(struct air_ctx *c, struct ptr_slot *s)
+{
+   if (s->nvals <= 1)
+      return s->v;
+   nir_def *tag = nir_load_scratch(&c->b, 1, 32, nir_imm_int(&c->b, (int)s->shadow), .align_mul = 4);
+   struct air_val *r = s->vals[s->nvals - 1];
+   for (int k = (int)s->nvals - 2; k >= 0; k--)
+      r = air_val_ptr_select(c, nir_ieq_imm(&c->b, tag, k), s->vals[k], r);
+   return r;
 }
 
 static struct air_val *
@@ -270,12 +300,12 @@ ptr_slot_load(struct air_ctx *c, const struct air_val *p, bool *handled)
    *handled = true;
    struct ptr_slot *s = e->data;
    if (s->conflict) {
-      air_error(c, "instruction: a pointer loaded from private byte %u, which two "
+      air_error(c, "instruction: a pointer loaded from private byte %u, which more than 8 "
                    "different pointers were stored to", (unsigned)off);
       return NULL;
    }
    s->answered = true;
-   return s->v;
+   return ptr_slot_value(c, s);
 }
 
 static struct air_val *
@@ -2255,6 +2285,16 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+      /* 12-01: an ARRAY of textures (array_ref<texture2d<..>> / array<..>: the parameter is a
+       * private pointer to texture handles, not a handle): the count is the location's second
+       * operand -- a constant, or a function-constant expression this cannot fold, then 8
+       * (each slot from .binding on is declared, so a runtime binds or names them). */
+      unsigned count = 1;
+      if (t->kind == AIR_TYPE_POINTER && t->addrspace == 0) {
+         int li = md_key(node, "air.location_index");
+         uint64_t cnt;
+         count = (li >= 0 && md_int(node, li + 2, &cnt) && cnt >= 1 && cnt <= 16) ? (unsigned)cnt : 8;
+      }
       /* A texture the shader writes is an image to Gallium, with its own
        * binding space; one it only samples or reads is a sampler view.
        */
@@ -2262,7 +2302,11 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          .class = AIR_PTR_TEXTURE,
          .binding = index,
          .is_image = write,
+         .count = count > 1 ? count : 0,
       };
+      for (unsigned k = 1; k < count; k++)
+         add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index + k, 0,
+                      sample || read, write, param, node);
       add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
                    sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
@@ -2629,6 +2673,8 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
  * the pipeline binds, so both are readable; a pipeline that bound neither
  * would read a descriptor it did not set up.
  */
+static bool store_through_choice(struct air_ctx *c, struct air_val *p, nir_def *v, unsigned align);
+
 static nir_def *
 load_through_choice(struct air_ctx *c, struct air_val *v, const struct air_type *t,
                     unsigned align)
@@ -2838,6 +2884,13 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
 
    if (in->sub == AIR_CAST_BITCAST && dt->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, in->operands[0]);
+      /* 12-01: a pointer chosen at run time keeps its choice through a bitcast (each side
+       * is a pointer of the same places; only the pointee type changes, and loads and GEPs
+       * through a choice take their types from the instruction) */
+      if (v && v->kind == AIR_VAL_PTR_SELECT) {
+         air_set(c, &in->base, v);
+         return true;
+      }
       if (!v || v->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a bitcast of something that is not a pointer");
       struct air_ptr p = v->ptr;
@@ -3393,6 +3446,74 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       if (p->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a load from something that is not a pointer");
       {
+         /* 12-01: a texture HANDLE loaded out of an array of textures (array_ref<texture>):
+          * element k (8 bytes, metal::texture2d's one pointer) is the texture at binding + k;
+          * at a run-time index, the choice between the `count` of them */
+         if (in->base.type->kind == AIR_TYPE_POINTER && p->ptr.class == AIR_PTR_TEXTURE &&
+             p->ptr.count > 1) {
+            uint64_t toff = 0;
+            struct air_ptr e = p->ptr;
+            e.offset = NULL;
+            e.count = 0;
+            if (!p->ptr.offset || const_offset(p->ptr.offset, &toff)) {
+               if (toff % 8 || toff / 8 >= p->ptr.count)
+                  return air_error(c, "instruction: texture %u of an array of %u", (unsigned)(toff / 8),
+                                   p->ptr.count);
+               e.binding = p->ptr.binding + (unsigned)(toff / 8);
+               air_set(c, &in->base, air_val_ptr(c, e));
+               return true;
+            }
+            e.binding = p->ptr.binding + p->ptr.count - 1;
+            struct air_val *r = air_val_ptr(c, e);
+            for (int k = (int)p->ptr.count - 2; k >= 0; k--) {
+               struct air_ptr ek = e;
+               ek.binding = p->ptr.binding + (unsigned)k;
+               r = air_val_ptr_select(c, nir_ieq_imm(&c->b, p->ptr.offset, 8 * k),
+                                      air_val_ptr(c, ek), r);
+            }
+            air_set(c, &in->base, r);
+            return true;
+         }
+         /* 12-01: a POINTER loaded from a private array at a RUN-TIME index (MPSImage
+          * trcB_kernel: `[4 x ptr addrspace(2)]` of its four table buffers, indexed by
+          * channel). Every private slot a pointer was stored to is a candidate; the
+          * result is the run-time choice between them, keyed by the byte offset (loads
+          * through it read every side, as any chosen pointer does). */
+         uint64_t koff;
+         if (in->base.type->kind == AIR_TYPE_POINTER && c->ptr_slots &&
+             p->ptr.class == AIR_PTR_SCRATCH && p->ptr.offset &&
+             !const_offset(p->ptr.offset, &koff)) {
+            uint64_t offs[16];
+            struct air_val *vals[16];
+            unsigned n = 0;
+            hash_table_foreach(c->ptr_slots, e) {
+               struct ptr_slot *ps = e->data;
+               if (ps->conflict || n == 16) {
+                  n = 17;
+                  break;
+               }
+               offs[n] = (uint64_t)(uintptr_t)e->key - 1;
+               vals[n++] = ptr_slot_value(c, ps);
+            }
+            if (n >= 1 && n <= 16) {
+               for (unsigned i = 1; i < n; i++)   /* by offset, so the chain is stable */
+                  for (unsigned j = i; j > 0 && offs[j - 1] > offs[j]; j--) {
+                     uint64_t to = offs[j]; offs[j] = offs[j - 1]; offs[j - 1] = to;
+                     struct air_val *tv = vals[j]; vals[j] = vals[j - 1]; vals[j - 1] = tv;
+                  }
+               struct air_val *r = vals[n - 1];
+               for (int i = (int)n - 2; i >= 0; i--) {
+                  nir_def *eq = nir_ieq_imm(&c->b, p->ptr.offset, (int64_t)offs[i]);
+                  r = same_val(vals[i], r) ? r : air_val_ptr_select(c, eq, vals[i], r);
+               }
+               hash_table_foreach(c->ptr_slots, e)
+                  ((struct ptr_slot *)e->data)->answered = true;
+               air_set(c, &in->base, r);
+               return true;
+            }
+         }
+      }
+      {
          bool handled;
          struct air_val *fw = ptr_slot_load(c, p, &handled);
          if (handled) {
@@ -3453,12 +3574,11 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return air_error(c, "instruction: a store of a pointer into memory, which this "
                              "frontend has no address to write");
       }
-      if (p->kind == AIR_VAL_PTR_SELECT)
-         return air_error(c, "instruction: a store through a chosen pointer, which would "
-                             "have to write both of them");
       nir_def *v = air_get_ssa(c, in->operands[0]);
       if (!v)
          return false;
+      if (p->kind == AIR_VAL_PTR_SELECT)   /* 12-01: only the chosen side is written */
+         return store_through_choice(c, p, v, in->align);
       if (p->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a store to something that is not a pointer");
       init_const_store(c, &p->ptr, v);
@@ -3482,6 +3602,51 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
 }
 
 /* -- the CFG ------------------------------------------------------------ */
+
+/* 12-01: one side of a run-time choice that has side effects (a store or texture write
+ * through a chosen pointer): the CFG is unstructured while translating (nir_goto), so
+ * goto_if(cond, A, B), each side jumping to J, and the cursor left in J -- where this
+ * block's phi stores then go (translate_body's end nop). */
+nir_block *
+air_new_block(struct air_ctx *c)
+{
+   nir_block *n = nir_block_create(c->nir);
+   exec_list_push_tail(&c->b.impl->body, &n->cf_node.node);
+   n->cf_node.parent = &c->b.impl->cf_node;
+   return n;
+}
+
+void
+air_choice_split(struct air_ctx *c, nir_def *cond, nir_block **a, nir_block **b, nir_block **j)
+{
+   *a = air_new_block(c);
+   *b = air_new_block(c);
+   *j = air_new_block(c);
+   nir_goto_if(&c->b, *a, cond, *b);
+   c->b.cursor = nir_after_block(*a);
+}
+
+static bool
+store_through_choice(struct air_ctx *c, struct air_val *p, nir_def *v, unsigned align)
+{
+   if (p->kind == AIR_VAL_PTR) {
+      init_const_store(c, &p->ptr, v);
+      return air_store_ptr(c, p->ptr, v, align);
+   }
+   if (p->kind != AIR_VAL_PTR_SELECT)
+      return air_error(c, "instruction: a store to something that is not a pointer");
+   nir_block *a, *b, *j;
+   air_choice_split(c, p->def, &a, &b, &j);
+   if (!store_through_choice(c, p->elems[0], v, align))
+      return false;
+   nir_goto(&c->b, j);
+   c->b.cursor = nir_after_block(b);
+   if (!store_through_choice(c, p->elems[1], v, align))
+      return false;
+   nir_goto(&c->b, j);
+   c->b.cursor = nir_after_block(j);
+   return true;
+}
 
 static nir_block *
 nir_block_of(struct air_ctx *c, const struct air_block *b)
