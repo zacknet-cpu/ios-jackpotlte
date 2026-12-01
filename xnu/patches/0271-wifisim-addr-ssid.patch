@@ -1,0 +1,114 @@
+0271: Wi-Fi sim (try 56 findings): SSID get = the SSID bytes (req_len 6) and BSSID get = the 6 address bytes
+(IO80211 put the version header into its CFData / read the BSSID as 1:0:0:0:2:0); while joined en0 is UP
+with 169.254.10.2/32 (a host address: no 169.254/16 route beside ncm0's), added/removed from a
+thread call -- configd runs no IPConfiguration on en0 (no IONetworkInterface, no network service).
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index d348a0b..dda1a69 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -46,6 +46,10 @@
+ #include <sys/sockio.h>
+ #include <sys/proc.h>
+ #include <net/dlil.h>   /* 0269: KEV_DL_LINK_ON/OFF for the simulated join */
++#include <net/kpi_protocol.h>
++#include <netinet/in.h>
++#include <sys/kpi_socket.h>
++#include <kern/thread_call.h>
+ 
+ /* bsd/net/if.c:3555 dispatches any IOCGROUP == 'i' ioctl to the interface. */
+ #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req)  */
+@@ -189,18 +193,18 @@ a5wifi_fill(struct apple80211req *req, uint8_t *d, uint32_t max, uint32_t *n)
+ 		return 0;
+ 	}
+ 	/* 0269: the joined network, apple80211_var.h layouts; ENXIO (not associated) otherwise */
+-	case 1:         /* SSID { version, ssid_len, ssid[32] } */
++	case 1:         /* SSID: the bytes themselves, req_len = their count (0271; try 56 showed the
++			 * version header inside IO80211's CFData) */
+ 		if (!a5wifi.assoc) {
+ 			return ENXIO;
+ 		}
+-		a5wifi_put32(d, 1); a5wifi_put32(d + 4, 6); memcpy(d + 8, "A8-SIM", 6); *n = 40;
++		memcpy(d, "A8-SIM", 6); *n = 6; req->req_len = 6;
+ 		return 0;
+-	case 9:         /* BSSID { version, ether_addr } */
++	case 9:         /* BSSID: the 6 address bytes (0271: "1:0:0:0:2:0" with a header) */
+ 		if (!a5wifi.assoc) {
+ 			return ENXIO;
+ 		}
+-		a5wifi_put32(d, 1);
+-		d[4] = 0x02; d[5] = 0x00; d[6] = 0x5e; d[7] = 0x8a; d[8] = 0x08; d[9] = 0x03; *n = 12;
++		d[0] = 0x02; d[1] = 0x00; d[2] = 0x5e; d[3] = 0x8a; d[4] = 0x08; d[5] = 0x03; *n = 6;
+ 		return 0;
+ 	case 4:         /* CHANNEL { version, { version, channel, flags } } */
+ 		if (!a5wifi.assoc) {
+@@ -370,6 +374,54 @@ a5xelte_wifi_uc_req(int is_set, struct apple80211req *req, uint8_t *out, uint32_
+ /* 0269: join / leave the simulated network. Link state goes the way configd watches it:
+  * KEV_DL_LINK_ON/OFF, IFF_RUNNING, SIOCGIFMEDIA IFM_ACTIVE; IO80211 hears the 802.11 events
+  * (SSID_CHANGED 2, BSSID_CHANGED 3, LINK_CHANGED 4, ASSOC_DONE 9). */
++/* 0271: en0's link-local address while joined: 169.254.10.<n>/32 -- a HOST address, so no
++ * 169.254/16 route competes with ncm0 (169.254.8.2/16, the PC link a8net runs on). configd does
++ * not run IPConfiguration on en0 (no IONetworkInterface, so no network service), so the kernel
++ * gives the address itself; from a thread call, not inside the interface's own ioctl. */
++static thread_call_t a5wifi_addr_call;
++static bool a5wifi_plumbed;
++
++static void
++a5wifi_addr_work(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	struct ifaliasreq ifra;
++	struct sockaddr_in *a;
++	socket_t so = NULL;
++	bool up = a5wifi.assoc;
++	errno_t err = 0;
++
++	if (a5wifi.ifp == NULL) {
++		return;
++	}
++	if (!a5wifi_plumbed) {
++		err = proto_plumb(PF_INET, a5wifi.ifp);
++		a5wifi_plumbed = err == 0 || err == EEXIST;
++	}
++	if (err == 0 || a5wifi_plumbed) {
++		err = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
++	}
++	if (err == 0) {
++		bzero(&ifra, sizeof(ifra));
++		snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "en0");
++		a = (struct sockaddr_in *)&ifra.ifra_addr;
++		a->sin_len = sizeof(*a);
++		a->sin_family = AF_INET;
++		a->sin_addr.s_addr = htonl(0xa9fe0a02);         /* 169.254.10.2 */
++		a = (struct sockaddr_in *)&ifra.ifra_mask;
++		a->sin_len = sizeof(*a);
++		a->sin_family = AF_INET;
++		a->sin_addr.s_addr = htonl(0xffffffff);
++		if (up) {
++			ifnet_set_flags(a5wifi.ifp, IFF_UP, IFF_UP);
++			err = sock_ioctl(so, SIOCAIFADDR, &ifra);
++		} else {
++			err = sock_ioctl(so, SIOCDIFADDR, &ifra);
++		}
++		sock_close(so);
++	}
++	printf("A5XELTE WIFI: en0 169.254.10.2/32 %s (err %d)\n", up ? "added" : "removed", err);
++}
++
+ static void
+ a5wifi_join(bool up)
+ {
+@@ -389,6 +441,14 @@ a5wifi_join(bool up)
+ 	}
+ 	printf("A5XELTE WIFI: %s the simulated network A8-SIM%s\n", up ? "joined" : "left",
+ 	    changed ? "" : " (no change)");
++	if (changed) {
++		if (a5wifi_addr_call == NULL) {
++			a5wifi_addr_call = thread_call_allocate(a5wifi_addr_work, NULL);
++		}
++		if (a5wifi_addr_call != NULL) {
++			thread_call_enter(a5wifi_addr_call);
++		}
++	}
+ }
+ 
+ static int
