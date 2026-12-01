@@ -1,0 +1,43 @@
+0257 (P23, try 40: phone -> PC still 0.54-0.63 MB/s with 1 ms polls, PC -> phone 5-8 MB/s): the IN
+side starts the next NTB from the TX completion event instead of the next poll, the ifnet queue
+is 256 frames (64 overflowed on a TCP burst and dropped silently), and the 30 s link line adds
+the NCM counters (rx/tx frames and blocks, bad, dropped).
+
+--- a/bsd/dev/a5xelte_usb.c
++++ b/bsd/dev/a5xelte_usb.c
+@@ -669,7 +669,7 @@ a5xelte_usb_probe(void)
+ #define A8N_EP_RX      6u        /* 0x03 bulk OUT */
+ #define A8N_EP_TX      7u        /* 0x83 bulk IN */
+ #define A8N_EP_INT     9u        /* 0x84 interrupt IN */
+-#define A8N_TXQ        64
++#define A8N_TXQ        256       /* 0257: was 64 (a TCP burst overflowed it) */
+ #define A8N_MS_VENDOR  0x20      /* 0255: MS OS 1.0 vendor request code */
+ 
+ /* Physical endpoints: 2n = OUT, 2n+1 = IN (DWC3 numbering).
+@@ -2935,6 +2935,7 @@ a8g_event(uint32_t ev)
+ 	}
+ 	if (a8g.ncm && type == 1 && ep == A8N_EP_TX) {
+ 		a8n.tx_busy = false;
++		a8n_tx_pump();          /* 0257: the next block at once, not at the next poll */
+ 		return;
+ 	}
+ 	if (a8g.ncm && type == 1 && ep == A8N_EP_INT) {
+@@ -3081,6 +3082,18 @@ a8g_thread(void *arg __unused, wait_result_t wr __unused)
+ 				    a8g.host_open ? "has the port open" : "has not opened the port",
+ 				    a8_usb_rd(a8g.dwc, A8_DSTS));
+ 			}
++			if (a8g.ncm) {
++				static uint64_t said_rx, said_tx;
++
++				if (a8n.rx_frames != said_rx || a8n.tx_frames != said_tx) {
++					said_rx = a8n.rx_frames;
++					said_tx = a8n.tx_frames;
++					printf("A5XELTE USB: NCM rx %llu frames / %llu blocks (%llu bad), tx %llu "
++					    "frames / %llu blocks, %llu dropped\n",
++					    a8n.rx_frames, a8n.rx_ntbs, a8n.rx_bad, a8n.tx_frames,
++					    a8n.tx_ntbs, a8n.tx_drop);
++				}
++			}
+ 		}
+ 		/* 0256: NCM traffic in the last ~2 s keeps the 1 ms polls (try 39: the
+ 		 * 20 ms quiet polls held TCP ACKs back, phone -> PC ran at 0.54 MB/s) */
