@@ -1,0 +1,225 @@
+0264 (P23, try 49 follow-up). Try 49 (0263): wifid took en0 (SIOCGIFMEDIA IEEE80211), opened the
+user client 40x, but its 15408-byte input arrives as a memory descriptor (structureInput NULL), so every
+call was refused; IO80211 then fell back to SIOCGA80211 on en0 (60 ioctls), all CARD_CAPABILITIES (12,
+len 13), unanswered. Now: the user client reads the input (and writes the output) through the
+descriptors; data answers laid out as Apple's public apple80211_ioctl.h / apple80211_var.h: 12 card
+capabilities (WEP TKIP AES_CCM PMGT TXPMGT SHSLOT SHPREAMBLE TKIPMIC WPA1 WPA2 WPA WME), 13 state INIT,
+14 phy b/g/n, 15 station, 19 power, 27 channels 1-11 (2.4 GHz), 28 locale FCC, 43/44 versions, 51 "CA";
+ioctl answers copied out to req_data. EOPNOTSUPP is 102 on Darwin (0263 compared 45).
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index df7b29e..70550b8 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -116,6 +116,90 @@ a5wifi_post_event(uint32_t code, const void *data, uint32_t length)
+  */
+ static int a5wifi_set(struct apple80211req *req);
+ 
++/* 0264: answers with data, laid out as Apple's apple80211_ioctl.h / apple80211_var.h
++ * (MacKernelSDK copies of the public IO80211 headers): what wifid asked first on try 49
++ * was CARD_CAPABILITIES (12, len 13). Each fills d (at most max bytes) and *n. */
++static void a5wifi_put32(uint8_t *d, uint32_t v) { d[0] = (uint8_t)v; d[1] = (uint8_t)(v >> 8); d[2] = (uint8_t)(v >> 16); d[3] = (uint8_t)(v >> 24); }
++static uint32_t
++a5wifi_vstr(uint8_t *d, uint32_t max, const char *str)
++{
++	uint32_t l = 0;
++	while (str[l] != 0) {
++		l++;
++	}
++	if (max < 6) {
++		return 0;
++	}
++	if (l > max - 6) {
++		l = max - 6;
++	}
++	a5wifi_put32(d, 1);
++	d[4] = (uint8_t)l;
++	d[5] = (uint8_t)(l >> 8);
++	memcpy(d + 6, str, l);
++	return 6 + l;
++}
++
++static int
++a5wifi_fill(struct apple80211req *req, uint8_t *d, uint32_t max, uint32_t *n)
++{
++	*n = 0;
++	if (max < 16) {
++		return EINVAL;
++	}
++	bzero(d, max);
++	switch (req->req_type) {
++	case 12:        /* CARD_CAPABILITIES { u32 version; u8 capabilities[] } */
++		a5wifi_put32(d, 1);
++		/* WEP 0, TKIP 1, AES_CCM 3, PMGT 6 | TXPMGT 8, SHSLOT 9, SHPREAMBLE 10, TKIPMIC 12,
++		 * WPA1 13, WPA2 14, WPA 15 | WME 17 */
++		d[4] = 0x4b; d[5] = 0xf7; d[6] = 0x02;
++		*n = max < 15 ? max : 15;
++		return 0;
++	case 13:        /* STATE { version, state }: APPLE80211_S_INIT */
++		a5wifi_put32(d, 1); a5wifi_put32(d + 4, 0); req->req_val = 0; *n = 8;
++		return 0;
++	case 14:        /* PHY_MODE { version, phy_mode, active }: AUTO|11B|11G|11N, 11G */
++		a5wifi_put32(d, 1); a5wifi_put32(d + 4, 0x1d); a5wifi_put32(d + 8, 0x8); *n = 12;
++		return 0;
++	case 15:        /* OP_MODE { version, op_mode }: APPLE80211_M_STA */
++		a5wifi_put32(d, 1); a5wifi_put32(d + 4, 1); req->req_val = 1; *n = 8;
++		return 0;
++	case 19: {      /* POWER { version, num_radios, power_state[] } */
++		uint32_t on = a5wifi.power ? 1 : 0;
++		a5wifi_put32(d, 1); a5wifi_put32(d + 4, 1); a5wifi_put32(d + 8, on);
++		req->req_val = (int32_t)on; *n = 12;
++		return 0;
++	}
++	case 27: {      /* SUPPORTED_CHANNELS { version, num, { version, channel, flags }[] }: 1-11, 2.4 GHz */
++		uint32_t k, cnt = 0;
++		a5wifi_put32(d, 1);
++		for (k = 1; k <= 11 && 8 + (cnt + 1) * 12 <= max; k++, cnt++) {
++			uint8_t *c = d + 8 + cnt * 12;
++			a5wifi_put32(c, 1); a5wifi_put32(c + 4, k); a5wifi_put32(c + 8, 0x8a);
++		}
++		a5wifi_put32(d + 4, cnt);
++		*n = 8 + cnt * 12;
++		return 0;
++	}
++	case 28:        /* LOCALE { version, locale }: FCC */
++		a5wifi_put32(d, 1); a5wifi_put32(d + 4, 1); *n = 8;
++		return 0;
++	case 43:        /* DRIVER_VERSION { version, u16 len, string } */
++		*n = a5wifi_vstr(d, max, "a8sim 0.2 (A8 2018, no radio)");
++		return 0;
++	case 44:        /* HARDWARE_VERSION */
++		*n = a5wifi_vstr(d, max, "simulated station");
++		return 0;
++	case 51:        /* COUNTRY_CODE { version, cc[3] } */
++		a5wifi_put32(d, 1); d[4] = 'C'; d[5] = 'A'; d[6] = ' '; *n = 7;
++		return 0;
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++
+ static int
+ a5wifi_get(struct apple80211req *req)
+ {
+@@ -149,20 +233,11 @@ a5xelte_wifi_uc_req(int is_set, struct apple80211req *req, uint8_t *out, uint32_
+ 	int error;
+ 
+ 	*outlen = 0;
+-	if (!is_set && req->req_type == 43 && out != NULL && outmax >= 8) {
+-		/* DRIVER_VERSION: { u32 version; u16 string_len; char string[] } (apple80211_var.h) */
+-		static const char v[] = "a8sim 0.1 (A8 2018, no radio)";
+-		uint32_t n = (uint32_t)sizeof(v) - 1;
+-		if (n > outmax - 6) {
+-			n = outmax - 6;
++	if (!is_set && out != NULL) {
++		error = a5wifi_fill(req, out, outmax, outlen);
++		if (error == EOPNOTSUPP) {
++			error = a5wifi_get(req);
+ 		}
+-		bzero(out, outmax);
+-		out[0] = 1;
+-		out[4] = (uint8_t)n;
+-		out[5] = (uint8_t)(n >> 8);
+-		memcpy(out + 6, v, n);
+-		*outlen = outmax;
+-		error = 0;
+ 	} else {
+ 		error = is_set ? a5wifi_set(req) : a5wifi_get(req);
+ 	}
+@@ -246,7 +321,19 @@ a5wifi_if_ioctl(ifnet_t ifp __unused, unsigned long cmd, void *data)
+ 	if (req == NULL) {
+ 		return EINVAL;
+ 	}
+-	error = is_set ? a5wifi_set(req) : a5wifi_get(req);
++	if (!is_set) {
++		/* 0264: data answers go to the caller's req_data (ifioctl runs in its context) */
++		uint8_t d[800];
++		uint32_t n = 0;
++		error = a5wifi_fill(req, d, sizeof(d), &n);
++		if (error == 0 && req->req_data != 0 && req->req_len != 0 && n != 0) {
++			error = copyout(d, req->req_data, n < req->req_len ? n : req->req_len);
++		} else if (error == EOPNOTSUPP) {
++			error = a5wifi_get(req);
++		}
++	} else {
++		error = a5wifi_set(req);
++	}
+ 	/* Say each request a bounded number of times: which of them wifid needs
+ 	 * is learned this way (never what a request carries). */
+ 	if (said < 2000) {
+@@ -389,7 +476,7 @@ a5xelte_wifi_uc_req(int is_set __unused, void *req __unused, void *out __unused,
+     unsigned int outmax __unused, unsigned int *outlen)
+ {
+ 	*outlen = 0;
+-	return 45;
++	return 102;     /* EOPNOTSUPP */
+ }
+ 
+ #endif  /* ARM64_BOARD_CONFIG_A5XELTE && JACKPOTLTE */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index f718eba..4efcba2 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -709,7 +709,25 @@ A8WLANSimUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	uint8_t *out = (uint8_t *)args->structureOutput;
+ 	uint32_t outmax = args->structureOutputSize;
+ 
++	/* 0264: try 49 showed the 15408-byte input arriving as a memory descriptor (in 0) */
++	uint8_t *inbuf = NULL;
++	if (in == NULL && args->structureInputDescriptor != NULL) {
++		IOMemoryDescriptor *md = args->structureInputDescriptor;
++		insize = (uint32_t)md->getLength();
++		if (insize >= req_at + sizeof(req) && insize <= 65536) {
++			inbuf = (uint8_t *)IOMallocData(insize);
++			if (inbuf != NULL && md->prepare() == kIOReturnSuccess) {
++				if (md->readBytes(0, inbuf, insize) == insize) {
++					in = inbuf;
++				}
++				md->complete();
++			}
++		}
++	}
+ 	if (selector != 0 || in == NULL || insize < req_at + sizeof(req)) {
++		if (inbuf) {
++			IOFreeData(inbuf, insize);
++		}
+ 		if (said++ < 40) {
+ 			printf("A5XELTE WIFI: uc selector %u in %u (struct %p) out %u: refused\n", selector,
+ 			    insize, in, outmax);
+@@ -718,14 +736,33 @@ A8WLANSimUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	}
+ 	memcpy(&cmd, in, sizeof(cmd));
+ 	memcpy(&req, in + req_at, sizeof(req));
+-	int error = a5xelte_wifi_uc_req((cmd & 0xff) == 200, &req, out, out ? outmax : 0, &outlen);
++	if (inbuf) {
++		IOFreeData(inbuf, insize);
++	}
++	uint8_t obuf[800];
++	bool odesc = (out == NULL && args->structureOutputDescriptor != NULL);
++	if (odesc) {
++		outmax = (uint32_t)args->structureOutputDescriptor->getLength();
++		if (outmax > sizeof(obuf)) {
++			outmax = sizeof(obuf);
++		}
++	}
++	int error = a5xelte_wifi_uc_req((cmd & 0xff) == 200, &req, out ? out : (odesc ? obuf : NULL),
++	    (out || odesc) ? outmax : 0, &outlen);
+ 	if (out != NULL) {
+ 		args->structureOutputSize = outlen;
++	} else if (odesc && outlen) {
++		IOMemoryDescriptor *od = args->structureOutputDescriptor;
++		if (od->prepare() == kIOReturnSuccess) {
++			od->writeBytes(0, obuf, outlen);
++			od->complete();
++		}
++		args->structureOutputDescriptorSize = outlen;
+ 	}
+ 	if (args->scalarOutputCount >= 1) {
+ 		args->scalarOutput[0] = (uint64_t)(int64_t)req.req_val;
+ 	}
+-	return error == 0 ? kIOReturnSuccess : (error == 45 /* EOPNOTSUPP */ ? kIOReturnUnsupported : kIOReturnError);
++	return error == 0 ? kIOReturnSuccess : (error == 102 /* EOPNOTSUPP */ ? kIOReturnUnsupported : kIOReturnError);
+ }
+ 
+ IOReturn
