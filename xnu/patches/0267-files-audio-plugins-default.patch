@@ -1,0 +1,44 @@
+0267: the console's fput/fmv/fmkdir allow /Library/Audio/Plug-Ins/ by default (a8audio=0 turns it off),
+matching /dev/redwood-audio's default since 0265: on the 0266 default the plug-ins could not be moved
+back from HAL.disabled because the check still wanted a8audio=1 on the (full) boot line.
+
+diff --git a/bsd/dev/a8_files.c b/bsd/dev/a8_files.c
+index 801a713..df20299 100644
+--- a/bsd/dev/a8_files.c
++++ b/bsd/dev/a8_files.c
+@@ -117,7 +117,7 @@ static bool
+ a8f_writable(const char *path)
+ {
+ 	size_t n = strlen(path);
+-	int audio = 0;
++	int audio = 1;  /* 0267: default on like /dev/redwood-audio (0265); a8audio=0 turns both off */
+ 
+ 	if (a8f_has(path, "/../") || a8f_has(path, "/./") ||
+ 	    (n >= 3 && strcmp(path + n - 3, "/..") == 0) || (n >= 2 && strcmp(path + n - 2, "/.") == 0)) {
+@@ -355,7 +355,7 @@ a8f_put(const char *args)
+ 	}
+ 	/* The data volume only, and no way out of it. */
+ 	if (!a8f_writable(a8f_put_state.path)) {
+-		printf("A8F PUT error: only files under /private/var/ (a8audio=1: also /Library/Audio/Plug-Ins/; no . or ..): %s\n",
++		printf("A8F PUT error: only files under /private/var/ (unless a8audio=0: also /Library/Audio/Plug-Ins/; no . or ..): %s\n",
+ 		    a8f_put_state.path);
+ 		a8f_put_reset();
+ 		return;
+@@ -585,7 +585,7 @@ a8f_mv(const char *args)
+ 		return;
+ 	}
+ 	if (!a8f_writable(from) || !a8f_writable(to)) {
+-		printf("A8F MV error: only under /private/var/ (a8audio=1: also /Library/Audio/Plug-Ins/; no . or ..): %s -> %s\n", from, to);
++		printf("A8F MV error: only under /private/var/ (unless a8audio=0: also /Library/Audio/Plug-Ins/; no . or ..): %s -> %s\n", from, to);
+ 		return;
+ 	}
+ 	error = a8_kernel_rename(from, to);
+@@ -608,7 +608,7 @@ a8f_mkdir(const char *args)
+ 		return;
+ 	}
+ 	if (!a8f_writable(path)) {
+-		printf("A8F MKDIR error: only under /private/var/ (a8audio=1: also /Library/Audio/Plug-Ins/; no . or ..): %s\n", path);
++		printf("A8F MKDIR error: only under /private/var/ (unless a8audio=0: also /Library/Audio/Plug-Ins/; no . or ..): %s\n", path);
+ 		return;
+ 	}
+ 	error = a8_kernel_mkdir(path);
