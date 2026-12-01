@@ -1,0 +1,75 @@
+0261 (P23 Wi-Fi to iOS, try 44 follow-up): wifid started on 0260 (ADT /arm-io/wlan) but sent no
+Apple80211 request: it waits for IOServiceAddMatchingNotification(IOServiceMatched, IOPropertyMatch
+{ IO80211InterfaceRole = Infrastructure }) and takes the BSD name from IOInterfaceName (wifid
+0x10006bd9c / 0x10006e6b0). With a8wifisim or a8wifi a plain IOService "A8WLANSimInterface" carrying
+IO80211InterfaceRole, IOInterfaceName/BSD Name en0, prefix en, unit 0 is registered. OP_MODE (15)
+answers station. No radio is touched with a8wifisim.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 565faec..524f22d 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -121,6 +121,9 @@ a5wifi_get(struct apple80211req *req)
+ 	case APPLE80211_IOC_STATE:
+ 		req->req_val = 0;       /* not associated: STUBBED */
+ 		return 0;
++	case 15:                        /* 0261: APPLE80211_IOC_OP_MODE: station (APPLE80211_M_STA) */
++		req->req_val = 1;
++		return 0;
+ 	default:
+ 		return EOPNOTSUPP;
+ 	}
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 3c3f328..bc35f3f 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -815,6 +815,49 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	/* Galaxy A8 2018: Apple80211 glue (en0 + SIOCS/GA80211), off unless
+ 	 * "a8wifi" is 1 (bsd/dev/a5xelte_wifi.c). */
+ 	a5xelte_wifi_probe();
++	/* 0261 (P23): wifid (16.5) finds its interface by IOServiceAddMatchingNotification on
++	 * IOPropertyMatch { IO80211InterfaceRole = Infrastructure } and reads the BSD name from
++	 * the matched service's IOInterfaceName, then Apple80211Open + bind (SIOCGA80211 /
++	 * SIOCSA80211 on en0, answered by a5xelte_wifi.c). A plain IOService carrying those
++	 * properties, only when the en0 glue is up (a8wifisim or a8wifi). */
++	{
++		int sim = 0, wifi = 0;
++		PE_parse_boot_argn("a8wifisim", &sim, sizeof(sim));
++		PE_parse_boot_argn("a8wifi", &wifi, sizeof(wifi));
++		if (sim || wifi) {
++			OSDictionary *props = OSDictionary::withCapacity(6);
++			IOService *svc = OSTypeAlloc(IOService);
++			OSString *role = OSString::withCString("Infrastructure");
++			OSString *ifn = OSString::withCString("en0");
++			OSString *pre = OSString::withCString("en");
++			OSNumber *unit = OSNumber::withNumber((unsigned long long)0, 32);
++			bool ok = false;
++			if (props && svc && role && ifn && pre && unit) {
++				props->setObject("IO80211InterfaceRole", role);
++				props->setObject("IOInterfaceName", ifn);
++				props->setObject("BSD Name", ifn);
++				props->setObject("IOInterfaceNamePrefix", pre);
++				props->setObject("IOInterfaceUnit", unit);
++				if (svc->init(props)) {
++					svc->setName("A8WLANSimInterface");
++					if (svc->attach(IOService::getServiceRoot())) {
++						svc->registerService();
++						ok = true;
++					}
++				}
++			}
++			printf("A5XELTE WIFI: IO80211InterfaceRole=Infrastructure service for en0 %s\n",
++			    ok ? "registered" : "FAILED");
++			OSSafeReleaseNULL(role);
++			OSSafeReleaseNULL(ifn);
++			OSSafeReleaseNULL(pre);
++			OSSafeReleaseNULL(unit);
++			OSSafeReleaseNULL(props);
++			if (!ok) {
++				OSSafeReleaseNULL(svc);
++			}
++		}
++	}
+ 	/* Galaxy A8 2018: KTD2692 flash/torch LED S-Wire line probe,
+ 	 * off unless "a8torch" is 1; it does not drive the LED
+ 	 * (bsd/dev/a5xelte_flashlight.c). */
