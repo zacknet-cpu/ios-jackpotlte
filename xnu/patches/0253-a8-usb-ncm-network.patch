@@ -1,0 +1,736 @@
+0253 (P23 USB networking): a8usbmode=3 = the CDC-ACM serial console exactly as mode 1 (interfaces
+0-1, same endpoints) plus a CDC-NCM network function on interfaces 2-3 (0x03 bulk OUT / 0x83 bulk IN
+/ 0x84 interrupt IN, physical 6/7/9, TX FIFOs 3/4), which Windows 10/11 binds to its inbox
+UsbNcm.sys and Linux to cdc_ncm. NTB-16, 16 KiB blocks each way; IN packs up to 32 queued frames
+per block. The ifnet "ncm0" (Ethernet, MAC 02:00:5e:8a:08:02) is made by the gadget thread 15 s
+after it starts and set to 169.254.8.2/16 (link-local: the PC's own 169.254 address needs no setup).
+NETWORK_CONNECTION + CONNECTION_SPEED_CHANGE (480 Mb/s) on SET_INTERFACE(3, 1); KEV_DL_LINK_ON/OFF
+to configd. Modes 0 and 1 unchanged (only the string table bound now follows the table in use).
+For fast file transfers with netxfer/a8netd (phone, TCP server) + a8net.py (PC, client only).
+
+--- a/bsd/dev/a5xelte_usb.c
++++ b/bsd/dev/a5xelte_usb.c
+@@ -49,6 +49,21 @@
+ #include <mach/task_info.h>
+ #include <kern/task.h>
+ #include <kern/locks.h>
++/* 0253 (P23): USB network (CDC-NCM) next to the serial console, a8usbmode=3 */
++#include <sys/kpi_mbuf.h>
++#include <sys/kpi_socket.h>
++#include <sys/sockio.h>
++#include <net/if.h>
++#include <net/if_types.h>
++#include <net/ethernet.h>
++#include <net/if_ether.h>
++#include <net/ether_if_module.h>
++#include <net/kpi_interface.h>
++#include <net/kpi_protocol.h>
++#include <netinet/in.h>
++#include <net/if_media.h>
++#include <net/dlil.h>
++#include <sys/kern_event.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* a8_slots.c: the two kernel slots in BOOT (Phase 2) */
+@@ -641,7 +656,20 @@ a5xelte_usb_probe(void)
+ #define A8G_MRX_MAX    0x1800u
+ #define A8G_TX         0x4000u
+ #define A8G_TX_MAX     0x1000u
+-#define A8G_DMA_SIZE   0x5000u
++#define A8G_DMA_SIZE   0xd000u   /* 0253: + the NCM blocks */
++/* 0253 NCM (a8usbmode=3): TRBs and the notification at the top of the ep0
++ * data page (descriptors use < 0x200 of it), one 16 KiB block each way. */
++#define A8N_TRB_RX     0x1f00u
++#define A8N_TRB_TX     0x1f10u
++#define A8N_TRB_INT    0x1f20u
++#define A8N_NOTIFY     0x1f40u
++#define A8N_RX         0x5000u
++#define A8N_TX         0x9000u
++#define A8N_NTB_MAX    0x4000u
++#define A8N_EP_RX      6u        /* 0x03 bulk OUT */
++#define A8N_EP_TX      7u        /* 0x83 bulk IN */
++#define A8N_EP_INT     9u        /* 0x84 interrupt IN */
++#define A8N_TXQ        64
+ 
+ /* Physical endpoints: 2n = OUT, 2n+1 = IN (DWC3 numbering).
+  *   2/3  vendor interface bulk OUT/IN      (endpoint addresses 0x01/0x81)
+@@ -682,8 +710,26 @@ static struct {
+ 	char        line[256];
+ 	uint32_t    line_len;
+ 	uint64_t    rx_bytes, tx_bytes;
++	/* 0253: a8usbmode=3, CDC-NCM network on interfaces 2-3 */
++	bool        ncm;
+ } a8g;
+ 
++static struct {
++	bool        eps;            /* endpoints configured */
++	bool        alt1;           /* data interface 3 in alternate 1: link up */
++	bool        tx_busy;
++	bool        int_busy;
++	bool        insize_pending; /* SET_NTB_INPUT_SIZE data stage due */
++	uint32_t    in_max;         /* host's NTB input size */
++	uint32_t    notify_step;    /* 0 none, 1 connect sent, 2 speed sent */
++	uint16_t    tx_seq;
++	ifnet_t     ifp;
++	lck_mtx_t  *lock;
++	mbuf_t      txq[A8N_TXQ];
++	unsigned    txq_head, txq_count;
++	uint64_t    rx_frames, tx_frames, rx_bad, tx_drop, rx_ntbs, tx_ntbs;
++} a8n;
++
+ /*
+  * Lines from the host wait here for the shell thread (a8s_cmd_thread).  One
+  * slot, as before, dropped every line that came while a command ran -- which
+@@ -883,7 +929,42 @@ static const uint8_t a8s_cfg_desc[75] = {
+ };
+ static const char *const a8s_strings[] = {
+ 	NULL, "jackpotlte", "A8 iOS kernel console", "A8IOS0001",
++	"02005E8A0801",                         /* 0253: NCM host MAC (iMACAddress) */
++};
++
++/*
++ * 0253 (a8usbmode=3): the same CDC-ACM console (interfaces 0-1, unchanged
++ * endpoints) plus a CDC-NCM network function on interfaces 2-3, which
++ * Windows 10/11 binds to its inbox UsbNcm.sys and Linux to cdc_ncm.
++ * Endpoints 0x03 bulk OUT / 0x83 bulk IN (physical 6/7), 0x84 interrupt IN
++ * (physical 9).  The phone is 169.254.8.2/16 (link-local: the PC picks its
++ * own 169.254 address with no setup).
++ */
++static const uint8_t a8n_cfg_desc[160] = {
++	9, 2, 160, 0, 4, 1, 0, 0x80, 250,
++	8, 11, 0, 2, 0x02, 0x02, 0x01, 0,       /* IAD: interfaces 0-1, CDC ACM */
++	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,     /* comm interface 0 */
++	5, 0x24, 0x00, 0x10, 0x01,              /* header, CDC 1.10 */
++	5, 0x24, 0x01, 0x00, 1,                 /* call management: data iface 1 */
++	4, 0x24, 0x02, 0x02,                    /* ACM: line coding + state */
++	5, 0x24, 0x06, 0, 1,                    /* union: 0 controls 1 */
++	7, 5, 0x82, 0x03, 16, 0, 9,             /* ep 0x82 interrupt IN */
++	9, 4, 1, 0, 2, 0x0a, 0x00, 0x00, 0,     /* data interface 1 */
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,        /* ep 0x01 bulk OUT, 512 */
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,        /* ep 0x81 bulk IN, 512 */
++	8, 11, 2, 2, 0x02, 0x0d, 0x00, 0,       /* IAD: interfaces 2-3, CDC NCM */
++	9, 4, 2, 0, 1, 0x02, 0x0d, 0x00, 0,     /* comm interface 2: NCM */
++	5, 0x24, 0x00, 0x10, 0x01,              /* header, CDC 1.10 */
++	5, 0x24, 0x06, 2, 3,                    /* union: 2 controls 3 */
++	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0, /* ethernet: MAC string 4, 1514 */
++	6, 0x24, 0x1a, 0x00, 0x01, 0x00,        /* NCM 1.00, no optional requests */
++	7, 5, 0x84, 0x03, 16, 0, 9,             /* ep 0x84 interrupt IN */
++	9, 4, 3, 0, 0, 0x0a, 0x00, 0x01, 0,     /* data interface 3 alt 0: no endpoints */
++	9, 4, 3, 1, 2, 0x0a, 0x00, 0x01, 0,     /* data interface 3 alt 1: NCM data */
++	7, 5, 0x03, 0x02, 0x00, 0x02, 0,        /* ep 0x03 bulk OUT, 512 */
++	7, 5, 0x83, 0x02, 0x00, 0x02, 0,        /* ep 0x83 bulk IN, 512 */
+ };
++static const uint8_t a8n_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x8a, 0x08, 0x02 };
+ 
+ static uint32_t
+ a8g_string(unsigned idx, uint8_t *out)
+@@ -895,7 +976,9 @@ a8g_string(unsigned idx, uint8_t *out)
+ 		out[0] = 4; out[1] = 3; out[2] = 0x09; out[3] = 0x04;
+ 		return 4;
+ 	}
+-	if (idx >= sizeof(a8g_strings) / sizeof(a8g_strings[0])) {
++	if (idx >= (a8g.serial ? sizeof(a8s_strings) / sizeof(a8s_strings[0]) :
++	    sizeof(a8g_strings) / sizeof(a8g_strings[0])) ||
++	    (idx == 4 && !a8g.ncm)) {
+ 		return 0;
+ 	}
+ 	for (const char *s = table[idx]; *s && n < 126; s++) {
+@@ -919,6 +1002,456 @@ mtp_rx_arm(void);
+ static void a8s_rx_done(void);
+ static void a8s_pump(void);
+ 
++
++/* ---------------------------------------------------------------------------
++ * 0253 (P23): CDC-NCM network, a8usbmode=3 (interfaces 2-3)
++ * ---------------------------------------------------------------------------
++ * One NTB (NCM transfer block, 16-bit format) of up to 16 KiB each way.  OUT:
++ * every datagram of the NTB goes up as one mbuf.  IN: what ifnet queued is
++ * packed into one NTB (NTH16 at 0, one NDP16 for up to 32 datagrams at 12,
++ * datagrams from 152 on, 4-byte aligned).  The gadget thread does all USB
++ * work; ifnet's output only queues and wakes it.
++ */
++#define A8N_NDP_SLOTS  32
++#define A8N_DG_START   152u     /* 12 + 8 + 4 * (32 + 1) */
++
++static inline uint16_t a8n_le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
++static inline void a8n_put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
++static inline void a8n_put32(uint8_t *p, uint32_t v) { a8n_put16(p, v); a8n_put16(p + 2, v >> 16); }
++
++static void
++a8n_rx_arm(void)
++{
++	a8g_start_trb(A8N_EP_RX, A8N_TRB_RX, A8N_RX, A8N_NTB_MAX, A8_TRBCTL_NORMAL);
++}
++
++static void
++a8n_input(const uint8_t *dg, uint32_t len)
++{
++	mbuf_t m = NULL;
++
++	if (a8n.ifp == NULL || len < ETHER_HDR_LEN || len > ETHER_MAX_LEN) {
++		a8n.rx_bad++;
++		return;
++	}
++	/* One mbuf with a 2 KiB cluster holds any frame (see sweet_usb.c). */
++	if (mbuf_gethdr(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
++	    mbuf_mclget(MBUF_DONTWAIT, MBUF_TYPE_DATA, &m) == 0 &&
++	    (mbuf_flags(m) & MBUF_EXT) && mbuf_maxlen(m) >= len) {
++		struct ifnet_stat_increment_param stats = {};
++
++		memcpy(mbuf_data(m), dg, len);
++		mbuf_setlen(m, len);
++		mbuf_pkthdr_setlen(m, len);
++		mbuf_pkthdr_setrcvif(m, a8n.ifp);
++		mbuf_pkthdr_setheader(m, mbuf_data(m));
++		mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
++		(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN,
++		    mbuf_len(m) - ETHER_HDR_LEN);
++		stats.packets_in = 1;
++		stats.bytes_in = len;
++		a8n.rx_frames++;
++		ifnet_input(a8n.ifp, m, &stats);
++	} else {
++		if (m != NULL) {
++			mbuf_freem(m);
++		}
++		a8n.rx_bad++;
++	}
++}
++
++static void
++a8n_rx_done(void)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(a8g.dma + A8N_TRB_RX);
++	const uint8_t *b = (const uint8_t *)(a8g.dma + A8N_RX);
++	uint32_t len, ndp, guard = 0;
++
++	a8g_sync(A8N_TRB_RX, 16);
++	len = A8N_NTB_MAX - (t[2] & 0xffffff);
++	a8g_sync(A8N_RX, A8N_NTB_MAX);
++	a8n.rx_ntbs++;
++	/* NTH16: "NCMH", header length 12, sequence, block length, first NDP */
++	if (len < 12 || memcmp(b, "NCMH", 4) != 0 || a8n_le16(b + 4) != 12) {
++		a8n.rx_bad++;
++		goto rearm;
++	}
++	if (a8n_le16(b + 8) < len) {
++		len = a8n_le16(b + 8);
++	}
++	ndp = a8n_le16(b + 10);
++	while (ndp != 0 && ndp + 8 <= len && guard++ < 8) {
++		uint32_t ndp_len = a8n_le16(b + ndp + 4);
++
++		if (memcmp(b + ndp, "NCM0", 4) != 0 || ndp_len < 16 || ndp + ndp_len > len) {
++			a8n.rx_bad++;
++			break;
++		}
++		for (uint32_t e = ndp + 8; e + 4 <= ndp + ndp_len; e += 4) {
++			uint32_t off = a8n_le16(b + e), dl = a8n_le16(b + e + 2);
++
++			if (off == 0 || dl == 0) {
++				break;
++			}
++			if (off + dl > len) {
++				a8n.rx_bad++;
++				break;
++			}
++			a8n_input(b + off, dl);
++		}
++		ndp = a8n_le16(b + ndp + 6);
++	}
++rearm:
++	if (a8n.alt1) {
++		a8n_rx_arm();
++	}
++}
++
++/* Pack what ifnet queued into one NTB and start it (gadget thread). */
++static void
++a8n_tx_pump(void)
++{
++	uint8_t *b = (uint8_t *)(a8g.dma + A8N_TX);
++	uint32_t pos = A8N_DG_START, n = 0;
++	uint32_t cap = a8n.in_max ? MIN(a8n.in_max, A8N_NTB_MAX) : A8N_NTB_MAX;
++
++	if (!a8n.alt1 || a8n.tx_busy || a8n.lock == NULL) {
++		return;
++	}
++	lck_mtx_lock(a8n.lock);
++	while (a8n.txq_count > 0 && n < A8N_NDP_SLOTS) {
++		mbuf_t m = a8n.txq[a8n.txq_head];
++		size_t len = mbuf_pkthdr_len(m);
++
++		if (len > ETHER_MAX_LEN - ETHER_CRC_LEN) {
++			mbuf_freem(m);
++			a8n.tx_drop++;
++		} else if (pos + len + 4 > cap) {
++			break;                  /* the next NTB takes it */
++		} else {
++			mbuf_copydata(m, 0, len, b + pos);
++			mbuf_freem(m);
++			a8n_put16(b + 12 + 8 + 4 * n, pos);
++			a8n_put16(b + 12 + 8 + 4 * n + 2, (uint32_t)len);
++			n++;
++			pos = (pos + (uint32_t)len + 3) & ~3u;
++			a8n.tx_frames++;
++		}
++		a8n.txq_head = (a8n.txq_head + 1) % A8N_TXQ;
++		a8n.txq_count--;
++	}
++	lck_mtx_unlock(a8n.lock);
++	if (n == 0) {
++		return;
++	}
++	/* A block of a multiple of 512 bytes would need a zero-length packet;
++	 * four more pad bytes (counted in the block length) do the same. */
++	if ((pos % 512) == 0) {
++		memset(b + pos, 0, 4);
++		pos += 4;
++	}
++	memcpy(b, "NCMH", 4);
++	a8n_put16(b + 4, 12);
++	a8n_put16(b + 6, a8n.tx_seq++);
++	a8n_put16(b + 8, pos);
++	a8n_put16(b + 10, 12);
++	memcpy(b + 12, "NCM0", 4);
++	a8n_put16(b + 16, 8 + 4 * (n + 1));
++	a8n_put16(b + 18, 0);
++	a8n_put16(b + 12 + 8 + 4 * n, 0);
++	a8n_put16(b + 12 + 8 + 4 * n + 2, 0);
++	a8n.tx_busy = true;
++	a8n.tx_ntbs++;
++	a8g_start_trb(A8N_EP_TX, A8N_TRB_TX, A8N_TX, pos, A8_TRBCTL_NORMAL);
++}
++
++/* NETWORK_CONNECTION (connected), then CONNECTION_SPEED_CHANGE (480 Mb/s). */
++static void
++a8n_notify_next(void)
++{
++	uint8_t *b = (uint8_t *)(a8g.dma + A8N_NOTIFY);
++	uint32_t len;
++
++	if (a8n.int_busy || a8n.notify_step >= 2 || !a8n.alt1) {
++		return;
++	}
++	memset(b, 0, 16);
++	b[0] = 0xa1;
++	a8n_put16(b + 4, 2);                    /* wIndex: interface 2 */
++	if (a8n.notify_step == 0) {
++		b[1] = 0x00;
++		a8n_put16(b + 2, 1);
++		len = 8;
++	} else {
++		b[1] = 0x2a;
++		a8n_put16(b + 6, 8);
++		a8n_put32(b + 8, 480000000u);
++		a8n_put32(b + 12, 480000000u);
++		len = 16;
++	}
++	a8n.notify_step++;
++	a8n.int_busy = true;
++	a8g_start_trb(A8N_EP_INT, A8N_TRB_INT, A8N_NOTIFY, len, A8_TRBCTL_NORMAL);
++}
++
++static void
++a8n_link(bool up)
++{
++	if (a8n.ifp != NULL) {
++		dlil_post_msg(a8n.ifp, KEV_DL_SUBCLASS,
++		    up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF, NULL, 0, FALSE);
++	}
++}
++
++static void
++a8n_drop_queue(void)
++{
++	if (a8n.lock == NULL) {
++		return;
++	}
++	lck_mtx_lock(a8n.lock);
++	while (a8n.txq_count > 0) {
++		mbuf_freem(a8n.txq[a8n.txq_head]);
++		a8n.txq_head = (a8n.txq_head + 1) % A8N_TXQ;
++		a8n.txq_count--;
++	}
++	lck_mtx_unlock(a8n.lock);
++}
++
++/* SET_INTERFACE on interface 3: alternate 1 = link up, 0 = down. */
++static void
++a8n_set_alt(unsigned alt)
++{
++	if (!a8n.eps) {
++		return;
++	}
++	if (alt == 1 && !a8n.alt1) {
++		a8n.alt1 = true;
++		a8n.tx_busy = false;
++		a8n.int_busy = false;
++		a8n.notify_step = 0;
++		a8n_rx_arm();
++		a8n_notify_next();
++		a8n_link(true);
++		printf("A5XELTE USB: NCM data interface up\n");
++	} else if (alt == 0 && a8n.alt1) {
++		a8n.alt1 = false;
++		a8n_drop_queue();
++		a8n_link(false);
++		printf("A5XELTE USB: NCM data interface down\n");
++	}
++}
++
++static void
++a8n_configure(void)
++{
++	if (a8g_epcmd(A8N_EP_RX, A8_DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3),
++	    (1u << 8) | ((uint32_t)A8N_EP_RX << 25), 0) ||
++	    a8g_epcmd(A8N_EP_RX, A8_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
++	    a8g_epcmd(A8N_EP_TX, A8_DEPCMD_SETEPCONFIG,
++	    (2u << 1) | (512u << 3) | (3u << 17),
++	    (1u << 8) | ((uint32_t)A8N_EP_TX << 25), 0) ||
++	    a8g_epcmd(A8N_EP_TX, A8_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
++	    a8g_epcmd(A8N_EP_INT, A8_DEPCMD_SETEPCONFIG,
++	    (3u << 1) | (16u << 3) | (4u << 17),
++	    (1u << 8) | (8u << 16) | ((uint32_t)A8N_EP_INT << 25), 0) ||
++	    a8g_epcmd(A8N_EP_INT, A8_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
++		printf("A5XELTE USB: NCM endpoints setup failed\n");
++		return;
++	}
++	a8_dwc_wr(A8_DALEPENA, a8_usb_rd(a8g.dwc, A8_DALEPENA) |
++	    (1u << A8N_EP_RX) | (1u << A8N_EP_TX) | (1u << A8N_EP_INT));
++	a8n.eps = true;
++	printf("A5XELTE USB: NCM 0x03/0x83/0x84 configured\n");
++}
++
++/* NCM class requests to interface 2.  Returns false to stall. */
++static bool
++a8n_class_request(uint8_t req, uint16_t value __unused, uint8_t *data, uint32_t *n)
++{
++	switch (req) {
++	case 0x80:                      /* GET_NTB_PARAMETERS */
++		memset(data, 0, 28);
++		a8n_put16(data + 0, 28);
++		a8n_put16(data + 2, 1);         /* NTB-16 only */
++		a8n_put32(data + 4, A8N_NTB_MAX);
++		a8n_put16(data + 8, 4);         /* wNdpInDivisor */
++		a8n_put16(data + 10, 0);
++		a8n_put16(data + 12, 4);        /* wNdpInAlignment */
++		a8n_put32(data + 16, A8N_NTB_MAX);
++		a8n_put16(data + 20, 4);
++		a8n_put16(data + 22, 0);
++		a8n_put16(data + 24, 4);
++		a8n_put16(data + 26, 0);        /* any number of datagrams */
++		*n = 28;
++		return true;
++	case 0x83:                      /* GET_NTB_FORMAT */
++		data[0] = 0;
++		data[1] = 0;
++		*n = 2;
++		return true;
++	case 0x84:                      /* SET_NTB_FORMAT (16-bit only) */
++		return true;
++	case 0x85:                      /* GET_NTB_INPUT_SIZE */
++		a8n_put32(data, a8n.in_max ? a8n.in_max : A8N_NTB_MAX);
++		*n = 4;
++		return true;
++	case 0x86:                      /* SET_NTB_INPUT_SIZE: read at the data stage */
++		a8n.insize_pending = true;
++		return true;
++	case 0x43:                      /* SET_ETHERNET_PACKET_FILTER */
++		return true;
++	default:
++		return false;
++	}
++}
++
++/* ---- the ifnet side: en-style "ncm0" ---- */
++
++static errno_t
++a8n_if_output(ifnet_t ifp, mbuf_t m)
++{
++	if (a8n.lock == NULL) {
++		mbuf_freem(m);
++		return 0;
++	}
++	lck_mtx_lock(a8n.lock);
++	if (a8n.txq_count == A8N_TXQ || !a8n.alt1) {
++		lck_mtx_unlock(a8n.lock);
++		mbuf_freem(m);
++		a8n.tx_drop++;
++		ifnet_stat_increment_out(ifp, 0, 0, 1);
++		return 0;
++	}
++	ifnet_stat_increment_out(ifp, 1, mbuf_pkthdr_len(m), 0);
++	a8n.txq[(a8n.txq_head + a8n.txq_count) % A8N_TXQ] = m;
++	a8n.txq_count++;
++	lck_mtx_unlock(a8n.lock);
++	thread_wakeup(&a8g.sleep_chan);
++	return 0;
++}
++
++static errno_t
++a8n_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++	switch (cmd) {
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64: {
++		struct ifmediareq *ifmr = (struct ifmediareq *)data;
++		user_addr_t list = (cmd == SIOCGIFMEDIA64) ?
++		    ((struct ifmediareq64 *)ifmr)->ifmu_ulist :
++		    CAST_USER_ADDR_T(((struct ifmediareq32 *)ifmr)->ifmu_ulist);
++		int media = IFM_ETHER | IFM_AUTO;
++
++		ifmr->ifm_current = media;
++		ifmr->ifm_active = a8n.alt1 ? (IFM_ETHER | IFM_1000_T | IFM_FDX) : media;
++		ifmr->ifm_mask = 0;
++		ifmr->ifm_status = IFM_AVALID | (a8n.alt1 ? IFM_ACTIVE : 0);
++		if (list != USER_ADDR_NULL && ifmr->ifm_count > 0) {
++			ifmr->ifm_count = 1;
++			return copyout(&media, list, sizeof(media));
++		}
++		ifmr->ifm_count = 1;
++		return 0;
++	}
++	case SIOCSIFADDR:
++	case SIOCAIFADDR:
++		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++		return 0;
++	case SIOCSIFFLAGS:
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		return 0;
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static void
++a8n_if_detach(ifnet_t ifp __unused)
++{
++}
++
++/* ncm0 = 169.254.8.2/16; made by the gadget thread once the stack is up. */
++static void
++a8n_if_create(void)
++{
++	struct ifnet_init_eparams init;
++	lck_grp_t *grp;
++	errno_t err;
++	socket_t so = NULL;
++
++	grp = lck_grp_alloc_init("a8_ncm", LCK_GRP_ATTR_NULL);
++	a8n.lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++	bzero(&init, sizeof(init));
++	init.ver = IFNET_INIT_CURRENT_VERSION;
++	init.len = sizeof(init);
++	init.flags = IFNET_INIT_LEGACY;
++	init.uniqueid = "a8-usb-ncm";
++	init.uniqueid_len = sizeof("a8-usb-ncm") - 1;
++	init.name = "ncm";
++	init.unit = 0;
++	init.family = IFNET_FAMILY_ETHERNET;
++	init.type = IFT_ETHER;
++	init.output = a8n_if_output;
++	init.demux = ether_demux;
++	init.add_proto = ether_add_proto;
++	init.del_proto = ether_del_proto;
++	init.check_multi = ether_check_multi;
++	init.framer_extended = ether_frameout_extended;
++	init.ioctl = a8n_if_ioctl;
++	init.detach = a8n_if_detach;
++	init.broadcast_addr = etherbroadcastaddr;
++	init.broadcast_len = ETHER_ADDR_LEN;
++	if (ifnet_allocate_extended(&init, &a8n.ifp) != 0) {
++		printf("A5XELTE USB: NCM ifnet_allocate failed\n");
++		a8n.ifp = NULL;
++		return;
++	}
++	ifnet_set_addrlen(a8n.ifp, ETHER_ADDR_LEN);
++	ifnet_set_hdrlen(a8n.ifp, sizeof(struct ether_header));
++	ifnet_set_mtu(a8n.ifp, ETHERMTU);
++	ifnet_set_baudrate(a8n.ifp, 480000000);
++	ifnet_set_flags(a8n.ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++	if (ifnet_attach(a8n.ifp, NULL) != 0) {
++		printf("A5XELTE USB: NCM ifnet_attach failed\n");
++		a8n.ifp = NULL;
++		return;
++	}
++	ifnet_set_lladdr(a8n.ifp, a8n_phone_mac, ETHER_ADDR_LEN);
++	err = proto_plumb(PF_INET, a8n.ifp);
++	if (err == 0) {
++		err = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
++	}
++	if (err == 0) {
++		struct ifaliasreq ifra;
++		struct sockaddr_in *a;
++
++		bzero(&ifra, sizeof(ifra));
++		snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "ncm0");
++		a = (struct sockaddr_in *)&ifra.ifra_addr;
++		a->sin_len = sizeof(*a);
++		a->sin_family = AF_INET;
++		a->sin_addr.s_addr = htonl(0xa9fe0802);         /* 169.254.8.2 */
++		a = (struct sockaddr_in *)&ifra.ifra_mask;
++		a->sin_len = sizeof(*a);
++		a->sin_family = AF_INET;
++		a->sin_addr.s_addr = htonl(0xffff0000);
++		a = (struct sockaddr_in *)&ifra.ifra_broadaddr;
++		a->sin_len = sizeof(*a);
++		a->sin_family = AF_INET;
++		a->sin_addr.s_addr = htonl(0xa9feffff);
++		err = sock_ioctl(so, SIOCAIFADDR, &ifra);
++		sock_close(so);
++	}
++	ifnet_set_flags(a8n.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++	printf("A5XELTE USB: ncm0 169.254.8.2/16 %s (err %d)\n",
++	    err ? "NOT configured" : "up", err);
++	if (a8n.alt1) {
++		a8n_link(true);
++	}
++}
++
+ /*
+  * SET_CONFIGURATION(1): both interfaces' bulk pairs.  Interface 0 has nothing
+  * listening, so its OUT data is read and dropped; interface 1 is the MTP
+@@ -960,6 +1493,9 @@ a8g_configure(void)
+ 		}
+ 		a8_dwc_wr(A8_DALEPENA, a8_usb_rd(a8g.dwc, A8_DALEPENA) |
+ 		    (1u << A8G_EP_MTX));
++		if (a8g.ncm) {
++			a8n_configure();
++		}
+ 		return;
+ 	}
+ 
+@@ -1000,7 +1536,9 @@ a8g_setup(void)
+ 	printf("A5XELTE USB: setup %02x %02x %04x %04x len %u\n",
+ 	    type, req, value, index, length);
+ 	a8g.data_in = (type & 0x80) != 0;
+-	if (a8g.serial && (type & 0x60) == 0x20) {      /* CDC class requests */
++	if (a8g.ncm && (type & 0x60) == 0x20 && (index & 0xff) == 2) {
++		ok = a8n_class_request(req, value, data, &n);     /* 0253 NCM */
++	} else if (a8g.serial && (type & 0x60) == 0x20) {      /* CDC class requests */
+ 		switch (req) {
+ 		case 0x20:                      /* SET_LINE_CODING: data ignored */
+ 			break;
+@@ -1037,6 +1575,12 @@ a8g_setup(void)
+ 			break;
+ 		case 2:
+ 		case 7:                         /* other-speed configuration */
++			if (a8g.ncm) {
++				memcpy(data, a8n_cfg_desc, sizeof(a8n_cfg_desc));
++				data[1] = (uint8_t)(value >> 8);
++				n = sizeof(a8n_cfg_desc);
++				break;
++			}
+ 			if (a8g.serial) {
+ 				memcpy(data, a8s_cfg_desc, sizeof(a8s_cfg_desc));
+ 				data[1] = (uint8_t)(value >> 8);
+@@ -1076,8 +1620,10 @@ a8g_setup(void)
+ 		data[1] = 0;
+ 		n = 2;
+ 	} else if (req == 10) {                 /* GET_INTERFACE */
+-		data[0] = 0;
++		data[0] = (a8g.ncm && (index & 0xff) == 3 && a8n.alt1) ? 1 : 0;
+ 		n = 1;
++	} else if (req == 11 && a8g.ncm && (index & 0xff) == 3) {
++		a8n_set_alt(value);             /* 0253: NCM data interface */
+ 	} else if (req == 11 || req == 1 || req == 3) {
+ 		/* SET_INTERFACE, CLEAR/SET_FEATURE: nothing to do. */
+ 	} else {
+@@ -2314,6 +2860,14 @@ a8g_event(uint32_t ev)
+ 			a8g.tx_busy = false;
+ 			a8s_rx_held = false;
+ 			mtp_open = false;
++			if (a8n.alt1) {
++				a8n.alt1 = false;
++				a8n_drop_queue();
++				a8n_link(false);
++			}
++			a8n.eps = false;
++			a8n.tx_busy = false;
++			a8n.int_busy = false;
+ 			if (a8g_resets++ < 20) {
+ 				printf("A5XELTE USB: bus reset\n");
+ 			}
+@@ -2338,6 +2892,19 @@ a8g_event(uint32_t ev)
+ 	unsigned type = (ev >> 6) & 0xf;
+ 	unsigned status = (ev >> 12) & 0xf;
+ 
++	if (a8g.ncm && type == 1 && ep == A8N_EP_RX) {
++		a8n_rx_done();
++		return;
++	}
++	if (a8g.ncm && type == 1 && ep == A8N_EP_TX) {
++		a8n.tx_busy = false;
++		return;
++	}
++	if (a8g.ncm && type == 1 && ep == A8N_EP_INT) {
++		a8n.int_busy = false;
++		a8n_notify_next();
++		return;
++	}
+ 	if (ep == A8G_EP_RX && type == 1) {
+ 		if (a8g.serial) {
+ 			a8s_rx_done();
+@@ -2368,6 +2935,17 @@ a8g_event(uint32_t ev)
+ 			a8g_setup();
+ 			break;
+ 		case A8G_DATA:
++			if (a8n.insize_pending && !a8g.data_in) {
++				const uint8_t *d = (const uint8_t *)(a8g.dma + A8G_DATA_BUF);
++				uint32_t v;
++
++				a8g_sync(A8G_DATA_BUF, 8);
++				v = (uint32_t)(d[0] | d[1] << 8 | d[2] << 16 | (uint32_t)d[3] << 24);
++				a8n.in_max = (v >= 2048 && v <= A8N_NTB_MAX) ? v :
++				    (v > A8N_NTB_MAX ? A8N_NTB_MAX : 2048);
++				printf("A5XELTE USB: NCM host NTB input size %u -> %u\n", v, a8n.in_max);
++			}
++			a8n.insize_pending = false;
+ 			a8g.state = A8G_WAIT_STATUS3;
+ 			break;
+ 		case A8G_STATUS:
+@@ -2437,6 +3015,19 @@ a8g_thread(void *arg __unused, wait_result_t wr __unused)
+ 			}
+ 			a8s_pump();
+ 		}
++		if (a8g.ncm) {
++			/* ifnet once the network stack is up (15 s into the thread) */
++			static uint64_t ifnet_after;
++
++			if (ifnet_after == 0) {
++				clock_interval_to_deadline(15, NSEC_PER_SEC, &ifnet_after);
++			}
++			if (a8n.ifp == NULL && a8n.lock == NULL &&
++			    mach_absolute_time() > ifnet_after) {
++				a8n_if_create();
++			}
++			a8n_tx_pump();
++		}
+ 		if ((++ticks % 60000) == 0 && a8g.events == 0) {
+ 			printf("A5XELTE USB: no events yet (DSTS 0x%08x)\n",
+ 			    a8_usb_rd(a8g.dwc, A8_DSTS));
+@@ -2455,6 +3046,7 @@ a8g_thread(void *arg __unused, wait_result_t wr __unused)
+ 			}
+ 		}
+ 		busy = count != 0 || a8g.tx_busy || a8s_rx_held || a8s_qhead != a8s_qtail ||
++		    a8n.tx_busy || a8n.txq_count != 0 ||
+ 		    (a8g.configured && a8g.host_open && a5xelte_log_position() != a8g.log_pos);
+ 		quiet = busy ? 0 : (quiet < 1000000u ? quiet + 1 : quiet);
+ 		a8g_sleep_ms(quiet < 200 ? 1 : a8g_idle_ms);
+@@ -2714,11 +3306,13 @@ a8_usb_gadget_start(vm_offset_t dwc, vm_offset_t phy)
+ 	}
+ 	int mode = 0;
+ 	PE_parse_boot_argn("a8usbmode", &mode, sizeof(mode));
+-	a8g.serial = mode == 1;
++	a8g.serial = mode == 1 || mode == 3;
++	a8g.ncm = mode == 3;                    /* 0253: + CDC-NCM network */
+ 	/* 115200 8N1, only reported back: the link runs at USB speed anyway. */
+ 	static const uint8_t coding[7] = { 0x00, 0xc2, 0x01, 0x00, 0, 0, 8 };
+ 	memcpy(a8g.line_coding, coding, sizeof(coding));
+ 	printf("A5XELTE USB: gadget as %s (a8usbmode=%d)\n",
++	    a8g.ncm ? "CDC-ACM serial console + CDC-NCM network" :
+ 	    a8g.serial ? "CDC-ACM serial console" : "iPhone + MTP", mode);
+ 
+ 	/*
