@@ -1,0 +1,120 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] bifrost: one copy of a constant UBO load per cluster of uses where 0124/0125 still spill (0126)
+
+After 0125, MPSImage k9x9RGBA2X6Yh still spilled (49 spills, 2923 fills) and ran over air_run's
+120 s on the phone. Liveness of its main block: peak 113 values, 82 of them the fp16 weight
+loads: each weight has 24 uses (12 outputs x 2 v2f16 halves), over 0124's 16 per load, so none
+was copied and all stayed live. In the shaders 0125 handles (the second probe compile still
+fails RA), 0124's copies are now one per cluster of uses (same block, within 64 instructions
+of the cluster's first use; at most 16 clusters, budget 2048): a weight's uses sit together at
+its tap, so it is loaded once per tap. 0125's texel budget there goes 8x/1024 -> 16x/2048.
+AIR_BI_UBO_REMAT_OLD=1 keeps 0124's per-use copies.
+(A depth-first "one output at a time" reordering was tried first and was worse: 2876 spills.)
+
+Host sweep (PAN_GPU_ID=6000) vs 0125: MPSImage spills 11357 -> 11206, inst 824996 -> 814298;
+k9x9RGBA2X6Yh 49 -> 0 (compile 9 s -> 0.3 s), k9x9RGBA2X5Yh 45 -> 0, k7x7RGBA2X5Yf 36 -> 0,
+k7x7RG2X5Yf 20 -> 0, k7x7RGBA2X5Yh 14 -> 0; k7x7RG1X7Yf +8, two others +2/+3; k9x9RG6X2Yf
+4257 -> 5135 inst (still 0 spills). Shaders 0125 does not touch: unchanged. SceneKit,
+QuartzCore, CoreImage identical.
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -5387,8 +5387,65 @@
+    return false;
+ }
+ 
++/* 0126: one copy per cluster of uses (same block, within BI_REMAT_UBO_GAP instructions of
++ * the cluster's first use).  MPSImage k9x9RGBA2X6Yh: each of the 81 fp16 weights has 24 uses
++ * (12 outputs x 2 v2f16 halves), over 0124's 16, so all 82 loads stayed live (peak 113
++ * values, 82 of them weights); the 24 uses of a weight sit together at its tap. */
++#define BI_REMAT_UBO_GAP 64
++
++static int
++bi_remat_ubo_cluster(nir_shader *nir, nir_intrinsic_instr *in, unsigned *total, unsigned budget)
++{
++   struct { nir_src *src; nir_instr *user; } u[64];
++   unsigned n = 0;
++
++   nir_foreach_use_including_if(src, &in->def) {
++      if (nir_src_is_if(src) || nir_src_parent_instr(src)->type == nir_instr_type_phi)
++         return 0;
++      if (n == ARRAY_SIZE(u))
++         return 0;
++      u[n].src = src;
++      u[n].user = nir_src_parent_instr(src);
++      n++;
++   }
++   for (unsigned i = 1; i < n; i++)
++      for (unsigned j = i; j > 0; j--) {
++         nir_instr *a = u[j - 1].user, *b = u[j].user;
++         if (a->block->index < b->block->index ||
++             (a->block == b->block && a->index <= b->index))
++            break;
++         nir_src *ts = u[j].src; nir_instr *ti = u[j].user;
++         u[j].src = u[j - 1].src; u[j].user = u[j - 1].user;
++         u[j - 1].src = ts; u[j - 1].user = ti;
++      }
++   unsigned groups = 0;
++   for (unsigned i = 0, first = 0; i < n; i++) {
++      if (i == 0 || u[i].user->block != u[first].user->block ||
++          u[i].user->index - u[first].user->index > BI_REMAT_UBO_GAP) {
++         first = i;
++         groups++;
++      }
++   }
++   if (groups == 0 || groups > 16 || *total + groups > budget)
++      return 0;
++   *total += groups;
++   nir_def *cur = NULL;
++   for (unsigned i = 0, first = 0; i < n; i++) {
++      if (i == 0 || u[i].user->block != u[first].user->block ||
++          u[i].user->index - u[first].user->index > BI_REMAT_UBO_GAP) {
++         first = i;
++         nir_intrinsic_instr *copy =
++            nir_instr_as_intrinsic(nir_instr_clone(nir, &in->instr));
++         nir_instr_insert_before(u[i].user, &copy->instr);
++         cur = &copy->def;
++      }
++      nir_src_rewrite(u[i].src, cur);
++   }
++   return 1;
++}
++
+ static bool
+-bi_remat_ubo(nir_shader *nir)
++bi_remat_ubo(nir_shader *nir, bool cluster)
+ {
+    if (!bi_remat_ubo_qualifies(nir))
+       return false;
+@@ -5397,12 +5454,22 @@
+    nir_foreach_function_impl(impl, nir) {
+       unsigned budget = 2048, total = 0;
+       bool p = false;
++      if (cluster)
++         nir_index_instrs(impl);
+       nir_foreach_block(block, impl) {
+          nir_foreach_instr_safe(instr, block) {
+             if (!bi_remat_ubo_is_const_load(instr))
+                continue;
+             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+             unsigned nuses = list_length(&in->def.uses);
++            if (cluster && !getenv("AIR_BI_UBO_REMAT_OLD")) {
++               if (bi_remat_ubo_cluster(nir, in, &total, budget)) {
++                  p = true;
++                  if (list_is_empty(&in->def.uses))
++                     nir_instr_remove(instr);
++               }
++               continue;
++            }
+             if (nuses > 16 || total + nuses > budget)
+                continue;
+             total += nuses;
+@@ -5526,7 +5593,7 @@
+ 
+    NIR_PASS(_, nir, bi_remat_tex, remat_tex2);
+    if (remat_ubo)
+-      NIR_PASS(_, nir, bi_remat_ubo);
++      NIR_PASS(_, nir, bi_remat_ubo, remat_tex2);
+    NIR_PASS(_, nir, nir_opt_sink, move_all);
+    NIR_PASS(_, nir, nir_opt_move, move_all);
+ 
