@@ -1,0 +1,35 @@
+0266 (P24 microSD step S0, read-only): console "ssp sdcd" prints the SD tray's card-detect pin gpa0-7
+(DT dwmmc2 card-detect, EINT function 0xf, no pull) and the GPA0 CON/DAT words, read from the ALIVE
+pin window the sensor-hub driver already maps. No write, no SD controller access (its clock may be
+gated). research/p24-microsd-plan.md.
+
+diff --git a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
+index e35ccef..0b786cd 100644
+--- a/bsd/dev/jackpotlte_ssp.c
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -904,6 +904,16 @@ a8_ssp_command(const char *args)
+ 		ssp_status();
+ 	} else if (ssp_is(args, "dump")) {
+ 		ssp_dump();
++	} else if (ssp_is(args, "sdcd")) {
++		/* 0266 (P24 microSD step S0): the SD tray's card-detect pin gpa0-7 (DT dwmmc2
++		 * card-detect, function 0xf EINT, no pull), read only from the ALIVE window */
++		if (ssp.alive == 0) {
++			printf("JACKPOTLTE SSP: sdcd: ALIVE window not mapped (a8ssp off)\n");
++			return;
++		}
++		uint32_t con = rd(ssp.alive, 0x000), dat = rd(ssp.alive, 0x004);
++		printf("JACKPOTLTE SSP: sdcd: gpa0-7 level %u (GPA0 CON 0x%08x DAT 0x%02x); "
++		    "insert/remove the card and ask again\n", (dat >> 7) & 1u, con, dat & 0xffu);
+ 	} else if (ssp_is(args, "on") || ssp_is(args, "off")) {
+ 		bool on = args[1] == 'n';
+ 		const char *p = args + (on ? 2 : 3);
+@@ -935,7 +945,7 @@ a8_ssp_command(const char *args)
+ 		printf("JACKPOTLTE SSP: %s type %u queued (first %d samples are printed)\n", on ? "on" : "off",
+ 		    type, PRINT_SAMPLES);
+ 	} else {
+-		printf("JACKPOTLTE SSP: ssp | ssp state|mask|rev | ssp on TYPE [MS] | ssp off TYPE | ssp dump\n");
++		printf("JACKPOTLTE SSP: ssp | ssp state|mask|rev | ssp on TYPE [MS] | ssp off TYPE | ssp dump | ssp sdcd\n");
+ 	}
+ }
+ 
