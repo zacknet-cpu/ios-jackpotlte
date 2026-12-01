@@ -1,0 +1,326 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] bifrost: clustered texel copies + TEXC prefix write mask in shaders that still spill (0125)
+
+After 0124, four MPSImage 9x9 filters still spill thousands of times and take over 120 s on
+the phone (k9x9RGBA2X2Yf 1502, RG6X2Yf 2177, RGBA2X6Yh 7930, RGBA2X5Yh 5390 spills).
+Liveness of RG6X2Yf's main block: peak 232 values = 127 texel channels + 82 weight loads +
+19 sums. 0120 copies a texel to each use but skips reads with > 12 uses, and an RG/RGBA
+texel counts one use per channel per output (24 for RG feeding 12 outputs); it also skipped
+16-bit results.
+
+0125, only where a SECOND probe compile (0124's UBO copies applied) still fails full-register
+allocation:
+ - 0120's texel copies become one copy per cluster of uses (uses within 8 instructions of
+   the cluster's first share it), at most 12 clusters, same 8x/1024 budget; 16-bit results
+   included.
+ - TEXC of a 32-bit result whose read channels are a prefix (x, xy, xyz) is emitted with
+   that write mask and holds only that many registers (bi_count_write_registers). Prefix
+   only, so compacted and in-place mask semantics write the same registers. Arm's compiler
+   always uses mask 0xF (no evidence either way): this part needs the phone's check.
+Knobs: AIR_BI_NO_REMAT_TEX2=1 (off), AIR_BI_TEX_REMAT_OLD=1 (0120 copies), AIR_BI_NO_TEXC_MASK=1,
+AIR_BI_TEX_REMAT_NO16=1.
+
+Host compile-only sweep (PAN_GPU_ID=6000), MPSImage 1825 functions: same exit codes, spills
+40867 -> 11357, instructions 876919 -> 824996, every shader that does not spill after 0124
+unchanged; RG6X2Yf 2177 -> 0, RGBA2X2Yf 1502 -> 0, RGBA2X6Yh 7930 -> 49, RGBA2X5Yh 5390 ->
+45, RGBA2X4Yh 1675 -> 0, k7x7RGBA2X5Yf 2134 -> 36; 8 already-spilling shaders spill more
+(k9x9RG1X7Yh 540 -> 660, k7x7RG1X7Yf 453 -> 539, ...). SceneKit, QuartzCore, CoreImage:
+identical.
+
+--- a/src/panfrost/compiler/compiler.h
++++ b/src/panfrost/compiler/compiler.h
+@@ -819,6 +819,7 @@
+    unsigned push_offset;
+    bool ra_probe;        /* 0124: stop at the first full-file RA failure, no spilling */
+    bool ra_probe_failed; /* 0124: that failure happened (nothing was packed) */
++   bool tex_mask;        /* 0125: TEXC writes only the read prefix (spilling shaders only) */
+ };
+ 
+ /* State of index-driven vertex shading for current shader */
+--- a/src/panfrost/compiler/bir.c
++++ b/src/panfrost/compiler/bir.c
+@@ -109,6 +109,9 @@
+       case BI_OPCODE_TEXC_DUAL:
+          if (ins->sr_count_2)
+             return ins->sr_count;
++         else if (ins->op == BI_OPCODE_TEXC && ins->write_mask &&
++                  !bi_is_regfmt_16(ins->register_format))
++            return util_bitcount(ins->write_mask); /* A8 0125: prefix mask */
+          else
+             return bi_is_regfmt_16(ins->register_format) ? 2 : 4;
+ 
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -4090,11 +4090,41 @@
+ 
+    bi_index dst = bi_temp(b->shader);
+ 
++   /* A8 0125: a 32-bit result whose read channels are a prefix (x, xy, xyz)
++    * is written with that write mask, so it only holds that many registers.
++    * Prefix only: compacted and in-place masks write the same registers. */
++   unsigned rmask = nir_def_components_read(&instr->def);
++   unsigned nwrite = 0;
++   if (b->shader->info.tex_mask && instr->def.bit_size == 32 &&
++       !getenv("AIR_BI_NO_TEXC_MASK") &&
++       (rmask == 0x1 || rmask == 0x3 || rmask == 0x7)) {
++      nwrite = util_bitcount(rmask);
++      desc.mask = rmask;
++   }
++
+    bi_instr *I =
+       bi_texc_to(b, dst, sr, cx, cy, bi_imm_u32(desc.packed),
+                  !nir_tex_instr_has_implicit_derivative(instr), sr_count, 0);
+    I->register_format = bi_reg_fmt_for_nir(instr->dest_type);
+ 
++   if (nwrite) {
++      I->write_mask = rmask;
++      bi_emit_cached_split_i32(b, dst, nwrite);
++      bi_index unpacked[4];
++      unsigned comps[4] = {0};
++      for (unsigned i = 0; i < instr->def.num_components; ++i) {
++         if (i < nwrite) {
++            unpacked[i] = dst;
++            comps[i] = i;
++         } else {
++            unpacked[i] = bi_zero();
++         }
++      }
++      bi_make_vec_to(b, bi_def_index(&instr->def), unpacked, comps,
++                     instr->def.num_components, 32);
++      return;
++   }
++
+    bi_index w[4] = {bi_null(), bi_null(), bi_null(), bi_null()};
+    bi_emit_split_i32(b, w, dst, res_size);
+    bi_emit_collect_to(b, bi_def_index(&instr->def), w,
+@@ -5189,8 +5219,9 @@
+    return true;
+ }
+ 
++#define BI_REMAT_TEX_GAP 8
+ static bool
+-bi_remat_tex_block(nir_builder *b, nir_block *block)
++bi_remat_tex_block(nir_builder *b, nir_block *block, bool bi_remat_tex_old)
+ {
+    unsigned ntex = 0;
+    nir_foreach_instr(instr, block) {
+@@ -5213,38 +5244,99 @@
+       if (tex->op != nir_texop_txl && tex->op != nir_texop_txf &&
+           tex->op != nir_texop_tex)
+          continue;
+-      if (tex->def.bit_size != 32)
+-         continue;   /* 16-bit results: copies made k9x9*Yh worse (pressure is elsewhere) */
++      if (tex->def.bit_size != 32 && (bi_remat_tex_old || getenv("AIR_BI_TEX_REMAT_NO16")))
++         continue;   /* 0120 skipped 16-bit results; 0125 clusters make them pay off (k9x9*Yh) */
+       unsigned nuses = list_length(&tex->def.uses);
+-      if (nuses <= 1 || nuses > 12 || total + nuses - 1 > budget)
++      if (nuses <= 1)
+          continue;
+-      total += nuses - 1;
+ 
+-      nir_foreach_use_safe(src, &tex->def) {
+-         nir_instr *user = nir_src_parent_instr(src);
+-         if (nir_src_is_if(src) || user->block != block ||
+-             user->type == nir_instr_type_phi || !bi_remat_path_clear(instr, user))
++      if (bi_remat_tex_old) {
++         if (nuses > 12 || total + nuses - 1 > budget)
+             continue;
+-         nir_tex_instr *copy = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
+-         nir_instr_insert_before(user, &copy->instr);
+-         nir_src_rewrite(src, &copy->def);
+-         progress = true;
++         total += nuses - 1;
++
++         nir_foreach_use_safe(src, &tex->def) {
++            nir_instr *user = nir_src_parent_instr(src);
++            if (nir_src_is_if(src) || user->block != block ||
++                user->type == nir_instr_type_phi || !bi_remat_path_clear(instr, user))
++               continue;
++            nir_tex_instr *copy = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
++            nir_instr_insert_before(user, &copy->instr);
++            nir_src_rewrite(src, &copy->def);
++            progress = true;
++         }
++         if (list_is_empty(&tex->def.uses))
++            nir_instr_remove(instr);   /* every use has its own copy now */
++         continue;
++      }
++
++      /* 0125: one copy per cluster of uses (uses within BI_REMAT_TEX_GAP instructions of the
++       * cluster's first use share it): an RG/RGBA texel's channels are used side by side, so
++       * a 2-channel texel feeding 12 outputs is 12 copies, not 24. Uses in other blocks, ifs
++       * and phis keep the original. */
++      struct { nir_src *src; nir_instr *user; } u[64];
++      unsigned n = 0;
++      bool ok = nuses <= 64;
++      if (ok) {
++         nir_foreach_use(src, &tex->def) {
++            nir_instr *user = nir_src_parent_instr(src);
++            if (nir_src_is_if(src) || user->block != block ||
++                user->type == nir_instr_type_phi || !bi_remat_path_clear(instr, user))
++               continue;
++            u[n].src = src;
++            u[n].user = user;
++            n++;
++         }
+       }
++      if (!ok || n < 2)
++         continue;
++      /* sort by position (instr->index from nir_index_instrs) */
++      for (unsigned i = 1; i < n; i++)
++         for (unsigned j = i; j > 0 && u[j - 1].user->index > u[j].user->index; j--) {
++            nir_src *ts = u[j].src; nir_instr *ti = u[j].user;
++            u[j].src = u[j - 1].src; u[j].user = u[j - 1].user;
++            u[j - 1].src = ts; u[j - 1].user = ti;
++         }
++      unsigned ngroups = 0;
++      for (unsigned i = 0, first = 0; i < n; i++) {
++         if (i == 0 || u[i].user->index - u[first].user->index > BI_REMAT_TEX_GAP) {
++            first = i;
++            ngroups++;
++         }
++      }
++      if (ngroups <= 1 || ngroups > 12 || total + ngroups - 1 > budget)
++         continue;
++      total += ngroups - 1;
++
++      nir_def *cur = NULL;
++      for (unsigned i = 0, first = 0; i < n; i++) {
++         if (i == 0 || u[i].user->index - u[first].user->index > BI_REMAT_TEX_GAP) {
++            first = i;
++            nir_tex_instr *copy = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
++            nir_instr_insert_before(u[i].user, &copy->instr);
++            cur = &copy->def;
++         }
++         nir_src_rewrite(u[i].src, cur);
++      }
++      progress = true;
+       if (list_is_empty(&tex->def.uses))
+-         nir_instr_remove(instr);   /* every use has its own copy now */
++         nir_instr_remove(instr);
+    }
+    return progress;
+ }
+ 
+ static bool
+-bi_remat_tex(nir_shader *nir)
++bi_remat_tex(nir_shader *nir, bool aggressive)
+ {
++   /* 0125 clusters (and 16-bit copies) only where the 0124 probe compile spilled */
++   bool old = !aggressive || getenv("AIR_BI_TEX_REMAT_OLD") != NULL;
+    bool progress = false;
+    nir_foreach_function_impl(impl, nir) {
+       nir_builder b = nir_builder_create(impl);
+       bool p = false;
++      nir_index_instrs(impl);
+       nir_foreach_block(block, impl)
+-         p |= bi_remat_tex_block(&b, block);
++         p |= bi_remat_tex_block(&b, block, old);
+       if (p)
+          nir_metadata_preserve(impl, nir_metadata_control_flow);
+       else
+@@ -5338,7 +5430,8 @@
+ }
+ 
+ static void
+-bi_optimize_nir(nir_shader *nir, unsigned gpu_id, bool is_blend, bool remat_ubo)
++bi_optimize_nir(nir_shader *nir, unsigned gpu_id, bool is_blend, bool remat_ubo,
++                bool remat_tex2)
+ {
+    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
+ 
+@@ -5431,7 +5524,7 @@
+                                nir_move_load_input | nir_move_comparisons |
+                                nir_move_copies | nir_move_load_ssbo;
+ 
+-   NIR_PASS(_, nir, bi_remat_tex);
++   NIR_PASS(_, nir, bi_remat_tex, remat_tex2);
+    if (remat_ubo)
+       NIR_PASS(_, nir, bi_remat_ubo);
+    NIR_PASS(_, nir, nir_opt_sink, move_all);
+@@ -6143,7 +6236,7 @@
+ bi_compile_variant(nir_shader *nir,
+                    const struct panfrost_compile_inputs *inputs,
+                    struct util_dynarray *binary, struct pan_shader_info *info,
+-                   enum bi_idvs_mode idvs, bool ra_probe)
++                   enum bi_idvs_mode idvs, bool ra_probe, bool tex_mask)
+ {
+    struct bi_shader_info local_info = {
+       .push = &info->push,
+@@ -6151,6 +6244,7 @@
+       .tls_size = info->tls_size,
+       .push_offset = info->push.count,
+       .ra_probe = ra_probe,
++      .tex_mask = tex_mask,
+    };
+ 
+    unsigned offset = binary->size;
+@@ -6273,16 +6367,17 @@
+    /* 0124: with many multi-use constant UBO loads, compile a clone first and stop at the
+     * first full-register-file allocation that fails; only then copy the loads to their uses
+     * (bi_remat_ubo). Compute and fragment shaders, never blend shaders. */
+-   bool remat_ubo = false;
++   bool remat_ubo = false, remat_tex2 = false;
+    bool optimize = !(bifrost_debug & BIFROST_DBG_NOOPT);
+    if (optimize && !inputs->is_blend && !getenv("AIR_BI_NO_REMAT_UBO") &&
+        (gl_shader_stage_is_compute(nir->info.stage) ||
+         nir->info.stage == MESA_SHADER_FRAGMENT)) {
+       if (getenv("AIR_BI_REMAT_UBO")) {
+          remat_ubo = true;
++         remat_tex2 = getenv("AIR_BI_NO_REMAT_TEX2") == NULL;
+       } else {
+          nir_shader *probe = nir_shader_clone(NULL, nir);
+-         bi_optimize_nir(probe, inputs->gpu_id, false, false);
++         bi_optimize_nir(probe, inputs->gpu_id, false, false, false);
+          if (bi_remat_ubo_qualifies(probe)) {
+             struct pan_shader_info saved = *info;
+             unsigned size = binary->size;
+@@ -6290,15 +6385,32 @@
+             info->tls_size = probe->scratch_size;
+             info->vs.idvs = false;
+             pan_nir_collect_varyings(probe, info);
+-            remat_ubo = !bi_compile_variant(probe, inputs, binary, info, BI_IDVS_NONE, true);
++            remat_ubo = !bi_compile_variant(probe, inputs, binary, info, BI_IDVS_NONE, true, false);
+             *info = saved;
+             binary->size = size;
+          }
+          ralloc_free(probe);
++
++         /* 0125: a second probe with the UBO copies; clustered texel copies, 16-bit copies and
++          * the TEXC prefix mask only if that one still fails full-register allocation */
++         if (remat_ubo && !getenv("AIR_BI_NO_REMAT_TEX2")) {
++            nir_shader *probe2 = nir_shader_clone(NULL, nir);
++            bi_optimize_nir(probe2, inputs->gpu_id, false, true, false);
++            struct pan_shader_info saved = *info;
++            unsigned size = binary->size;
++
++            info->tls_size = probe2->scratch_size;
++            info->vs.idvs = false;
++            pan_nir_collect_varyings(probe2, info);
++            remat_tex2 = !bi_compile_variant(probe2, inputs, binary, info, BI_IDVS_NONE, true, false);
++            *info = saved;
++            binary->size = size;
++            ralloc_free(probe2);
++         }
+       }
+    }
+ 
+-   bi_optimize_nir(nir, inputs->gpu_id, inputs->is_blend, remat_ubo);
++   bi_optimize_nir(nir, inputs->gpu_id, inputs->is_blend, remat_ubo, remat_tex2);
+ 
+    info->tls_size = nir->scratch_size;
+    info->vs.idvs = bi_should_idvs(nir, inputs);
+@@ -6306,10 +6418,10 @@
+    pan_nir_collect_varyings(nir, info);
+ 
+    if (info->vs.idvs) {
+-      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_POSITION, false);
+-      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_VARYING, false);
++      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_POSITION, false, remat_tex2);
++      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_VARYING, false, remat_tex2);
+    } else {
+-      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_NONE, false);
++      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_NONE, false, remat_tex2);
+    }
+ 
+    if (gl_shader_stage_is_compute(nir->info.stage)) {
