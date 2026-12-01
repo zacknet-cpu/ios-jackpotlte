@@ -1,0 +1,173 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] bifrost: texture reads move to their (single) use cluster, across blocks and image stores, where 0124/0125 still spill (0127)
+
+After 0126 the 1-2 channel MPSImage filters still spilled hundreds of times (k9x9R1X9Yh 896,
+k9x9RG1X8Yh 662, k9x9R1X7Yf 561, ...) and k9x9R1X9Yh ran over air_run's 120 s on the phone.
+Their reads with one use (or one cluster of uses) were never touched by 0120/0125 (nothing to
+copy) and stayed where Apple's code put them, at the top of the block: 75-90 texel channels
+live until their use far below, often in the output's bounds-check if-block. In the shaders
+0125 handles: such a read moves down to its use cluster (no copy); a cluster may be in a later
+block when the only order-bound intrinsics in the function are image stores; and texel reads may
+pass image_store (a storage image, not the sampled source; AIR_BI_TEX_PAST_STORES=0 turns both
+off). AIR_BI_TEX_DEBUG=1 says why cross-block moves are off.
+
+Host compile-only sweep (PAN_GPU_ID=6000), MPSImage vs 0126: spills 11206 -> 5793, inst
+814298 -> 800089, 10 shaders better, none worse (4 non-spilling ones +2..8 instructions):
+k9x9R1X9Yh 896 -> 0, RG1X8Yh 662 -> 0, RG1X7Yh 660 -> 0, RG5X1Yh 638 -> 0, RG1X6Yh 622 -> 0,
+R1X7Yf 561 -> 0, k7x7RG1X7Yf 547 -> 0. Vs c649f32 (0124): 40867 -> 5793, 29 better, none worse.
+SceneKit, QuartzCore, CoreImage identical.
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -5205,13 +5205,18 @@
+ /* 0120: nothing between a and b (same block, a before b) that a texture read must not
+  * cross: an intrinsic that cannot be reordered (image/memory stores, barriers, fences) */
+ static bool
+-bi_remat_path_clear(nir_instr *a, nir_instr *b)
++bi_remat_path_clear_ex(nir_instr *a, nir_instr *b, bool past_image_stores)
+ {
+    for (nir_instr *i = nir_instr_next(a); i && i != b; i = nir_instr_next(i)) {
+       if (i->type == nir_instr_type_call)
+          return false;
+       if (i->type == nir_instr_type_intrinsic) {
+          nir_intrinsic_instr *in = nir_instr_as_intrinsic(i);
++         /* 0126: in shaders that still spill, a sampled-texture read may pass a store to
++          * a storage image (a different binding: MPS reads its source texture and writes
++          * its destination); AIR_BI_TEX_PAST_STORES=0 turns that off */
++         if (past_image_stores && in->intrinsic == nir_intrinsic_image_store)
++            continue;
+          if (!(nir_intrinsic_infos[in->intrinsic].flags & NIR_INTRINSIC_CAN_REORDER))
+             return false;
+       }
+@@ -5219,10 +5224,18 @@
+    return true;
+ }
+ 
++static bool
++bi_remat_path_clear(nir_instr *a, nir_instr *b)
++{
++   return bi_remat_path_clear_ex(a, b, false);
++}
++
+ #define BI_REMAT_TEX_GAP 8
+ static bool
+-bi_remat_tex_block(nir_builder *b, nir_block *block, bool bi_remat_tex_old)
++bi_remat_tex_block(nir_builder *b, nir_block *block, bool bi_remat_tex_old, bool cross)
+ {
++   const char *pe = getenv("AIR_BI_TEX_PAST_STORES");
++   bool past = !bi_remat_tex_old && !(pe && pe[0] == '0');
+    unsigned ntex = 0;
+    nir_foreach_instr(instr, block) {
+       if (instr->type == nir_instr_type_tex)
+@@ -5247,6 +5260,24 @@
+       if (tex->def.bit_size != 32 && (bi_remat_tex_old || getenv("AIR_BI_TEX_REMAT_NO16")))
+          continue;   /* 0120 skipped 16-bit results; 0125 clusters make them pay off (k9x9*Yh) */
+       unsigned nuses = list_length(&tex->def.uses);
++      if (nuses == 0)
++         continue;
++      if (nuses == 1 && !bi_remat_tex_old) {
++         /* 0126: a read with one use is not copied, but it is moved down to that use:
++          * k9x9R1X9Yh kept 90 such reads at the top of its block (Apple's order), all live
++          * until their use far below (896 spills) */
++         nir_src *src = list_first_entry(&tex->def.uses, nir_src, use_link);
++         nir_instr *user = nir_src_parent_instr(src);
++         if (nir_src_is_if(src) || user->type == nir_instr_type_phi || nir_instr_prev(user) == instr)
++            continue;
++         /* another block (the output's bounds-check if): only when nothing in the shader but
++          * image stores must keep its place (bi_remat_tex sets cross) */
++         if (user->block == block ? bi_remat_path_clear_ex(instr, user, past) : cross) {
++            nir_instr_move(nir_before_instr(user), instr);
++            progress = true;
++         }
++         continue;
++      }
+       if (nuses <= 1)
+          continue;
+ 
+@@ -5280,15 +5311,16 @@
+       if (ok) {
+          nir_foreach_use(src, &tex->def) {
+             nir_instr *user = nir_src_parent_instr(src);
+-            if (nir_src_is_if(src) || user->block != block ||
+-                user->type == nir_instr_type_phi || !bi_remat_path_clear(instr, user))
++            if (nir_src_is_if(src) || user->type == nir_instr_type_phi ||
++                (user->block != block && !cross) ||
++                (user->block == block && !bi_remat_path_clear_ex(instr, user, past)))
+                continue;
+             u[n].src = src;
+             u[n].user = user;
+             n++;
+          }
+       }
+-      if (!ok || n < 2)
++      if (!ok || n == 0)
+          continue;
+       /* sort by position (instr->index from nir_index_instrs) */
+       for (unsigned i = 1; i < n; i++)
+@@ -5299,18 +5331,28 @@
+          }
+       unsigned ngroups = 0;
+       for (unsigned i = 0, first = 0; i < n; i++) {
+-         if (i == 0 || u[i].user->index - u[first].user->index > BI_REMAT_TEX_GAP) {
++         if (i == 0 || u[i].user->block != u[first].user->block ||
++             u[i].user->index - u[first].user->index > BI_REMAT_TEX_GAP) {
+             first = i;
+             ngroups++;
+          }
+       }
+-      if (ngroups <= 1 || ngroups > 12 || total + ngroups - 1 > budget)
++      if (ngroups == 1) {
++         /* 0126: one cluster: no copy, the read moves down to the cluster */
++         if (nir_instr_prev(u[0].user) != instr) {
++            nir_instr_move(nir_before_instr(u[0].user), instr);
++            progress = true;
++         }
++         continue;
++      }
++      if (ngroups > 12 || total + ngroups - 1 > budget)
+          continue;
+       total += ngroups - 1;
+ 
+       nir_def *cur = NULL;
+       for (unsigned i = 0, first = 0; i < n; i++) {
+-         if (i == 0 || u[i].user->index - u[first].user->index > BI_REMAT_TEX_GAP) {
++         if (i == 0 || u[i].user->block != u[first].user->block ||
++             u[i].user->index - u[first].user->index > BI_REMAT_TEX_GAP) {
+             first = i;
+             nir_tex_instr *copy = nir_instr_as_tex(nir_instr_clone(b->shader, instr));
+             nir_instr_insert_before(u[i].user, &copy->instr);
+@@ -5334,9 +5376,33 @@
+    nir_foreach_function_impl(impl, nir) {
+       nir_builder b = nir_builder_create(impl);
+       bool p = false;
++      /* 0126: may a texture read move into a later block?  Only if no intrinsic in the
++       * function must keep its place, image stores aside */
++      bool cross = !old;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_call)
++               cross = false;
++            if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++               if (in->intrinsic != nir_intrinsic_image_store &&
++                   !(nir_intrinsic_infos[in->intrinsic].flags & NIR_INTRINSIC_CAN_REORDER)) {
++                  if (getenv("AIR_BI_TEX_DEBUG"))
++                     fprintf(stderr, "remat_tex: no cross-block moves: %s\n",
++                             nir_intrinsic_infos[in->intrinsic].name);
++                  cross = false;
++               }
++            }
++         }
++      }
++      {
++         const char *pe = getenv("AIR_BI_TEX_PAST_STORES");
++         if (pe && pe[0] == '0')
++            cross = false;
++      }
+       nir_index_instrs(impl);
+       nir_foreach_block(block, impl)
+-         p |= bi_remat_tex_block(&b, block, old);
++         p |= bi_remat_tex_block(&b, block, old, cross);
+       if (p)
+          nir_metadata_preserve(impl, nir_metadata_control_flow);
+       else
