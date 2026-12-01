@@ -1,0 +1,144 @@
+0268: (1) Proximity (batch 3 console test): 'ssp on 29' (PROXIMITY_RAW, 27+2) streams 1-byte samples
+(TMD3725 8-bit counts) and a proximity ADD sent later gave the first type 8 report ('prox state=0
+raw=0'); the boot-time ADD never did. Size [29]=1; proximity ADD sent again 10 s after the first.
+(2) unentitled_ios_sim_launch defaults on for this board (required; frees 28 bytes of the boot line for
+the rotation probe). (3) Wi-Fi sim, layouts from research/p23-wifi-layouts.md (static RE of IO80211
+16.5): 96/423 scalar 0, 97 empty parent, 106 RSSI bounds, 254 HW channels (1-11), 383 SetProperty
+accepted, SCAN_REQ (10/86) -> SCAN_DONE event (code 10), SCAN_RESULT (11) returns one open network
+"A8-SIM" (ch 6, -50 dBm, 02:00:5e:8a:08:03) then EIO. No radio is touched.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 46f830e..f3b9c03 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -115,6 +115,7 @@ a5wifi_post_event(uint32_t code, const void *data, uint32_t length)
+  * need the service is refused, not faked.
+  */
+ static int a5wifi_set(struct apple80211req *req);
++static uint32_t a5wifi_scan_cursor = 1;  /* 0268: 0 = the simulated result not yet returned */
+ 
+ /* 0264: answers with data, laid out as Apple's apple80211_ioctl.h / apple80211_var.h
+  * (MacKernelSDK copies of the public IO80211 headers): what wifid asked first on try 49
+@@ -193,6 +194,46 @@ a5wifi_fill(struct apple80211req *req, uint8_t *d, uint32_t max, uint32_t *n)
+ 		return 0;
+ 	case 103:       /* CURRENT_NETWORK: not associated (0265; try 50 polled it 41x) */
+ 		return ENXIO;
++	/* 0268: layouts from research/p23-wifi-layouts.md (static RE of IO80211 16.5) */
++	case 96:        /* VIRTUAL_IF_ROLE: scalar in req_val, 0 = primary */
++	case 423:       /* (unnamed, newer) scalar in req_val */
++		req->req_val = 0;
++		return 0;
++	case 97:        /* VIRTUAL_IF_PARENT: NUL ifname, empty for the primary interface */
++		*n = 16;
++		return 0;
++	case 106:       /* RSSI_BOUNDS { version, rssi_min, rssi_max, threshold } */
++		a5wifi_put32(d, 1); a5wifi_put32(d + 4, (uint32_t)-95); a5wifi_put32(d + 8, (uint32_t)-20);
++		a5wifi_put32(d + 12, (uint32_t)-80); *n = 16;
++		return 0;
++	case 254: {     /* HW_SUPPORTED_CHANNELS: same layout as SUPPORTED_CHANNELS */
++		struct apple80211req r2 = *req;
++		r2.req_type = 27;
++		return a5wifi_fill(&r2, d, max, n);
++	}
++	case 11: {      /* SCAN_RESULT: one result per get, EIO after the last (cursor) */
++		if (a5wifi_scan_cursor != 0 || max < 160) {
++			return EIO;
++		}
++		static const uint8_t ie[] = { 0x00, 0x06, 'A', '8', '-', 'S', 'I', 'M',
++			                      0x01, 0x04, 0x82, 0x84, 0x8b, 0x96,
++			                      0x03, 0x01, 0x06 };
++		a5wifi_put32(d, 1);
++		a5wifi_put32(d + 4, 1);                 /* channel.version */
++		a5wifi_put32(d + 8, 6);                 /* channel 6 */
++		a5wifi_put32(d + 12, 0x8a);             /* 2.4 GHz, 20 MHz, active */
++		d[22] = 0xce; d[23] = 0xff;             /* rssi -50 */
++		d[24] = 100;                            /* beacon interval */
++		d[26] = 0x01;                           /* capabilities: ESS (open) */
++		d[28] = 0x02; d[29] = 0x00; d[30] = 0x5e; d[31] = 0x8a; d[32] = 0x08; d[33] = 0x03;
++		d[34] = 4;                              /* nrates */
++		a5wifi_put32(d + 36, 2); a5wifi_put32(d + 40, 4); a5wifi_put32(d + 44, 11); a5wifi_put32(d + 48, 22);
++		d[96] = 6; memcpy(d + 97, "A8-SIM", 6);
++		d[138] = sizeof(ie); memcpy(d + 140, ie, sizeof(ie));
++		a5wifi_scan_cursor = 1;
++		*n = max < 1164 ? max : 1164;
++		return 0;
++	}
+ 	case 51:        /* COUNTRY_CODE { version, cc[3] } */
+ 		a5wifi_put32(d, 1); d[4] = 'C'; d[5] = 'A'; d[6] = ' '; *n = 7;
+ 		return 0;
+@@ -256,6 +297,13 @@ static int
+ a5wifi_set(struct apple80211req *req)
+ {
+ 	switch (req->req_type) {
++	case 383:       /* 0268: Apple80211SetProperty { version, plist_len, plist[] }: accepted, ignored */
++		return 0;
++	case 10:        /* 0268: SCAN_REQ / SCAN_REQ_MULTIPLE: results ready at once, SCAN_DONE (10) */
++	case 86:
++		a5wifi_scan_cursor = 0;
++		a5wifi_post_event(10, NULL, 0);
++		return 0;
+ 	case APPLE80211_IOC_POWER: {
+ 		bool on = req->req_val != 0;
+ 		bool changed;
+diff --git a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
+index 0b786cd..a2fd2a6 100644
+--- a/bsd/dev/jackpotlte_ssp.c
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -355,7 +355,7 @@ static struct {
+ } pend;
+ 
+ static const uint8_t ssp_sample_size[32] = {
+-	[1] = 6, [2] = 7, [4] = 6, [5] = 18, [6] = 6, [8] = 2,
++	[1] = 6, [2] = 7, [4] = 6, [5] = 18, [6] = 6, [8] = 2, [29] = 1 /* 0268: PROXIMITY_RAW, 1 byte (TMD3725 8-bit) */,
+ };
+ 
+ static int16_t
+@@ -392,6 +392,7 @@ ssp_print_sample(uint8_t type, const uint8_t *s, uint32_t dt)
+ }
+ 
+ static uint32_t ssp_mcu_msgs, ssp_unparsed_logged;   /* 0254: log limits */
++static uint64_t ssp_prox_readd;                      /* 0268: second proximity ADD at */
+ 
+ /* one data frame: len bytes in ssp.frame, all bounds checked */
+ static void
+@@ -788,8 +789,22 @@ ssp_thread(void *arg, wait_result_t w)
+ 			}
+ 			ssp_add_fail[t] = 0;
+ 			ssp_have_ms[t] = w;
++			if (t == 8 && w != 0) {
++				/* 0268: the boot-time proximity ADD never produced a report (tries 37-46, even
++				 * covered); one sent by hand later did at once ("prox state=0 raw=0"). Send it
++				 * again 10 s after the first. */
++				nanoseconds_to_absolutetime(10000ull * NSEC_PER_MSEC, &d);
++				ssp_prox_readd = mach_absolute_time() + d;
++			}
+ 			break;
+ 		}
++		if (ssp_prox_readd != 0 && mach_absolute_time() > ssp_prox_readd) {
++			ssp_prox_readd = 0;
++			if (ssp_have_ms[8] != 0) {
++				printf("JACKPOTLTE SSP: proximity on again (0268)\n");
++				(void)ssp_request(CMD_ADD, 8, ssp_have_ms[8]);
++			}
++		}
+ 		for (int i = 0; i < 8 && ssp_rx(); i++) {
+ 			/* bounded burst */
+ 		}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ac771be..0da23f7 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -193,7 +193,13 @@ static TUNABLE(bool, bootarg_arm64e_preview_abi, "-arm64e_preview_abi", false);
+ #endif /* __has_feature(ptrauth_calls) */
+ 
+ #if DEBUG || DEVELOPMENT
++#if defined(JACKPOTLTE)
++/* 0268: required on this port (A8-HANDOFF: without it launchd is SIGKILLed), so on by default:
++ * frees 28 bytes of the 608-byte boot line (unentitled_ios_sim_launch=0 still turns it off) */
++static TUNABLE(bool, unentitled_ios_sim_launch, "unentitled_ios_sim_launch", true);
++#else
+ static TUNABLE(bool, unentitled_ios_sim_launch, "unentitled_ios_sim_launch", false);
++#endif
+ #endif /* DEBUG || DEVELOPMENT */
+ #endif /* XNU_TARGET_OS_OSX */
+ 
