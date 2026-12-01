@@ -329,6 +329,14 @@ struct air_shader_info {
     */
    uint32_t null_query_textures;
    unsigned null_query_ubo;
+   /* 12-01: threadgroup buffer ARGUMENTS past index 0 ([[threadgroup(1..7)]]). Each is
+    * sized by the dispatch, so their bases are not known here: buffer k's base is word k
+    * of constant buffer tg_base_ubo - 1 (bytes, from the start of threadgroup memory),
+    * which the runtime fills with static size (threadgroup_bytes) + the sum of the
+    * 16-aligned lengths of buffers 0..k-1, and asks for all their lengths as
+    * variable_shared_mem. tg_buffers: bit k = the shader has buffer k. 0 = none past 0. */
+   unsigned tg_base_ubo;
+   uint32_t tg_buffers;
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call

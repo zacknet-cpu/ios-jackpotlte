@@ -1802,6 +1802,8 @@ null_texture_query(struct air_ctx *c, const struct air_inst *in, const struct ai
          if (r->kind == AIR_RESOURCE_CONSTANT_BUFFER && r->index < 32)
             used |= 1u << r->index;
       }
+      if (c->info->tg_base_ubo)   /* 12-01: the threadgroup-base word's index */
+         used |= 1u << (c->info->tg_base_ubo - 1);
       unsigned free_index = 0;
       while (free_index < 15 && (used & (1u << free_index)))
          free_index++;

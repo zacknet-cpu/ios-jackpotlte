@@ -706,6 +706,17 @@ int rwa_dispatch_tg(struct rwa_compute *compute, const struct rwa_bindings *bind
 		    const unsigned groups[3], const unsigned group_size[3],
 		    unsigned threadgroup_length, char *why, size_t why_size);
 
+/*
+ * 12-01: rwa_dispatch_tg with every -setThreadgroupMemoryLength:atIndex: the encoder holds:
+ * threadgroup_lengths[k] for index k, num_lengths of them (0..8). A kernel with threadgroup
+ * buffers past index 0 needs this one; rwa_dispatch_tg is it with one length.
+ */
+int rwa_dispatch_tgs(struct rwa_compute *compute, const struct rwa_bindings *bindings,
+		     const struct rwa_buffer_bind *table, unsigned table_count,
+		     const unsigned groups[3], const unsigned group_size[3],
+		     const unsigned *threadgroup_lengths, unsigned num_lengths,
+		     char *why, size_t why_size);
+
 /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
 int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
 /* rwa_finish in two: flush and take the fence; then wait for it (any thread, without the lock). */

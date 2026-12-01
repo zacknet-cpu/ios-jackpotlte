@@ -172,6 +172,7 @@ struct rwa_device {
     * last bind_stage bound, one bit each. Bound as a user constant buffer, which Panfrost
     * reads when the draw or dispatch is emitted, so it has to outlive the bind. */
    uint32_t null_query_word[PIPE_SHADER_TYPES][4];
+   uint32_t tg_base_word[8];   /* 12-01: threadgroup buffer bases (nir_air.h tg_base_ubo) */
 
    /* What a slot a shader asks is_null_texture about is bound to when the caller left it
     * empty: one texel of zeros of the declared shape, so the GPU is never given an empty
@@ -4866,7 +4867,19 @@ rwa_dispatch_tg(struct rwa_compute *compute, const struct rwa_bindings *bindings
                 const unsigned groups[3], const unsigned group_size[3],
                 unsigned threadgroup_length, char *why, size_t why_size)
 {
+   return rwa_dispatch_tgs(compute, bindings, table, table_count, groups, group_size,
+                           &threadgroup_length, 1, why, why_size);
+}
+
+int
+rwa_dispatch_tgs(struct rwa_compute *compute, const struct rwa_bindings *bindings,
+                 const struct rwa_buffer_bind *table, unsigned table_count,
+                 const unsigned groups[3], const unsigned group_size[3],
+                 const unsigned *threadgroup_lengths, unsigned num_lengths,
+                 char *why, size_t why_size)
+{
    RWA_GUARD();
+   unsigned threadgroup_length = num_lengths ? threadgroup_lengths[0] : 0;
    struct rwa_device *device = compute->device;
    struct pipe_context *pipe = device->pipe;
    const char *name = compute->info.entry_point ? compute->info.entry_point : "the shader";
@@ -4902,6 +4915,24 @@ rwa_dispatch_tg(struct rwa_compute *compute, const struct rwa_bindings *bindings
       return -1;
    }
 
+   /* 12-01: threadgroup buffers 0..7 (nir_air.h tg_buffers): every one the shader has
+    * needs its length; the bases of 1..7 go to the shader in a word each */
+   uint32_t tg_used = compute->info.tg_buffers;
+   unsigned tg_total = 0;
+   uint32_t tg_base[8] = { 0 };
+   for (unsigned k = 0; k < 8; k++) {
+      if (!(tg_used & (1u << k)))
+         continue;
+      unsigned len = k < num_lengths ? threadgroup_lengths[k] : 0;
+      if (len == 0) {
+         say(why, why_size, "%s takes threadgroup buffer %u, whose size only the dispatch can "
+                            "give (Metal's -setThreadgroupMemoryLength:atIndex:%u), and none "
+                            "was given", name, k, k);
+         return -1;
+      }
+      tg_base[k] = compute->info.threadgroup_bytes + tg_total;
+      tg_total += ALIGN_POT(len, 16);
+   }
    if (compute->dynamic_threadgroup && threadgroup_length == 0) {
       say(why, why_size, "%s takes a threadgroup buffer whose size only the dispatch can "
                          "give (Metal's -setThreadgroupMemoryLength:atIndex:), and none "
@@ -4939,8 +4970,17 @@ rwa_dispatch_tg(struct rwa_compute *compute, const struct rwa_bindings *bindings
       .grid = { groups[0], groups[1], groups[2] },
       /* the threadgroup argument, placed after the static arrays (air_to_nir.c) */
       .variable_shared_mem = compute->dynamic_threadgroup
-                                ? ALIGN_POT(threadgroup_length, 16) : 0,
+                                ? (tg_used ? tg_total : ALIGN_POT(threadgroup_length, 16)) : 0,
    };
+   if (compute->info.tg_base_ubo) {
+      memcpy(device->tg_base_word, tg_base, sizeof(tg_base));
+      struct pipe_constant_buffer word = {
+         .user_buffer = device->tg_base_word,
+         .buffer_size = sizeof(device->tg_base_word),
+      };
+      pipe->set_constant_buffer(pipe, PIPE_SHADER_COMPUTE, compute->info.tg_base_ubo - 1,
+                                false, &word);
+   }
    pipe->launch_grid(pipe, &grid);
 
    /* Waited for here, and not left to rwa_finish, because this is the call that can

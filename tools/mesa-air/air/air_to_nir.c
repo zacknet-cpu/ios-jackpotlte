@@ -2233,8 +2233,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
           * previous ones end, which only the runtime knows. One is all the
           * corpus uses, so its base is zero and anything else is refused.
           */
-         if (index != 0)
-            return air_error(c, "interface: a second threadgroup buffer (index %u)",
+         /* 12-01: buffers past 0 take their base from the runtime (tg_base_ubo) */
+         if (index >= 8)
+            return air_error(c, "interface: threadgroup buffer index %u (0-7 are taken)",
                              (unsigned)index);
          break;
       default:
@@ -5419,10 +5420,40 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
                        c.params[i]->ptr.class == AIR_PTR_SHARED;
       if (dynamic_tg) {
          c.shared_size = ALIGN_POT(c.shared_size, 16);
-         for (unsigned i = 0; i < c.num_params; i++)
-            if (c.params[i] && c.params[i]->kind == AIR_VAL_PTR &&
-                c.params[i]->ptr.class == AIR_PTR_SHARED)
+         for (unsigned i = 0; i < c.num_params && !c.error[0]; i++) {
+            if (!(c.params[i] && c.params[i]->kind == AIR_VAL_PTR &&
+                  c.params[i]->ptr.class == AIR_PTR_SHARED))
+               continue;
+            unsigned k = c.params[i]->ptr.binding;
+            c.info->tg_buffers |= 1u << k;
+            if (k == 0) {
                c.params[i]->ptr.offset = nir_imm_int(&c.b, (int)c.shared_size);
+               continue;
+            }
+            /* 12-01: a second (third, ...) threadgroup buffer: its base is a word the
+             * runtime writes (nir_air.h tg_base_ubo), in the highest constant buffer
+             * index the shader leaves free (is_null_texture's word takes the lowest) */
+            if (!c.info->tg_base_ubo) {
+               uint32_t used = 0;
+               for (unsigned r = 0; r < c.info->num_resources; r++)
+                  if (c.info->resources[r].kind == AIR_RESOURCE_CONSTANT_BUFFER &&
+                      c.info->resources[r].index < 32)
+                     used |= 1u << c.info->resources[r].index;
+               int free_index = 14;
+               while (free_index >= 0 && (used & (1u << free_index)))
+                  free_index--;
+               if (free_index < 0) {
+                  air_error(&c, "interface: threadgroup buffer %u, and constant buffers 0-14 "
+                                "are all the shader's own: no index left for its base", k);
+                  break;
+               }
+               c.info->tg_base_ubo = free_index + 1;
+            }
+            c.params[i]->ptr.offset =
+               nir_load_ubo(&c.b, 1, 32, nir_imm_int(&c.b, c.info->tg_base_ubo - 1),
+                            nir_imm_int(&c.b, 4 * k), .align_mul = 4, .align_offset = 0,
+                            .range_base = 0, .range = 32);
+         }
       }
    }
    if (!c.error[0])
@@ -5496,6 +5527,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
 
    if (c.info->null_query_ubo)
       c.nir->info.num_ubos = MAX2(c.nir->info.num_ubos, c.info->null_query_ubo);
+   if (c.info->tg_base_ubo)
+      c.nir->info.num_ubos = MAX2(c.nir->info.num_ubos, c.info->tg_base_ubo);
 
    c.nir->scratch_size = c.scratch_size;
    c.nir->info.shared_size = c.shared_size;

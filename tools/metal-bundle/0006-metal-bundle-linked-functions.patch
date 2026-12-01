@@ -1,12 +1,14 @@
-JackpotlteMetal 0006: MTLLinkedFunctions -> rwa_compute_create_linked (P13 function stitching L1 in the runtime, 12-01).
+JackpotlteMetal 0006: MTLLinkedFunctions -> rwa_compute_create_linked; threadgroup lengths 0..7 -> rwa_dispatch_tgs (12-01).
 
 functions + privateFunctions of a compute pipeline's linkedFunctions are passed to libredwoodair as linked
 modules (each MTLFunction's bitcode, by name); binaryFunctions refused by name; an older library
 without rwa_compute_create_linked refuses a pipeline with linked functions by name.
+-setThreadgroupMemoryLength:atIndex: keeps indices 0..7 and the dispatch passes them all (a kernel
+with [[threadgroup(1..7)]] buffers: MPSImage mergeLines_parallel); older libraries get index 0 as before.
 
 diff -ru a/redwoodmetal.m b/redwoodmetal.m
 --- a/redwoodmetal.m	2026-12-01 13:31:55.513334379 -0500
-+++ b/redwoodmetal.m	2026-12-01 13:32:21.400131125 -0500
++++ b/redwoodmetal.m	2026-12-01 13:36:13.135074989 -0500
 @@ -204,6 +204,15 @@
   * descriptor's two arrays, Metal's numbers: MTLAttributeFormat, MTLStepFunction,
   * MTLIndexType. */
@@ -36,7 +38,18 @@ diff -ru a/redwoodmetal.m b/redwoodmetal.m
  	struct rwa_texture *(*texture_create)(struct rwa_device *,
  					      const struct rwa_texture_shape *, char *, size_t);
  	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
-@@ -615,6 +630,7 @@
+@@ -537,6 +552,10 @@
+ 	int (*dispatch_tg)(struct rwa_compute *, const struct rwa_bindings *,
+ 			   const struct rwa_buffer_bind *, unsigned, const unsigned[3],
+ 			   const unsigned[3], unsigned, char *, size_t);
++	/* jackpotlte 0006: every threadgroup length, index 0..7 (NULL in an older library) */
++	int (*dispatch_tgs)(struct rwa_compute *, const struct rwa_bindings *,
++			    const struct rwa_buffer_bind *, unsigned, const unsigned[3],
++			    const unsigned[3], const unsigned *, unsigned, char *, size_t);
+ 	int (*module_argbufs)(struct rwa_device *, const void *, size_t, const char *,
+ 			      struct rwa_argbuf_layout *, unsigned, unsigned *, char *,
+ 			      size_t);
+@@ -615,6 +634,7 @@
  	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
  	*(void **)&mesa.compute_create_stage_in = dlsym(mesa.handle,
  						      "rwa_compute_create_stage_in");
@@ -44,7 +57,23 @@ diff -ru a/redwoodmetal.m b/redwoodmetal.m
  	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
  	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
  	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
-@@ -4295,7 +4311,63 @@
+@@ -634,6 +654,7 @@
+ 	 * so -newArgumentEncoder... checks for these before it makes one. */
+ 	*(void **)&mesa.dispatch_buffers = dlsym(mesa.handle, "rwa_dispatch_buffers");
+ 	*(void **)&mesa.dispatch_tg = dlsym(mesa.handle, "rwa_dispatch_tg");
++	*(void **)&mesa.dispatch_tgs = dlsym(mesa.handle, "rwa_dispatch_tgs");
+ 	*(void **)&mesa.module_argbufs = dlsym(mesa.handle, "rwa_module_argbufs");
+ 	*(void **)&mesa.argbuf_encode_buffer = dlsym(mesa.handle, "rwa_argbuf_encode_buffer");
+ 	*(void **)&mesa.argbuf_encode_texture = dlsym(mesa.handle, "rwa_argbuf_encode_texture");
+@@ -2712,6 +2733,7 @@
+ 	unsigned count, textureCount, samplerCount;
+ 	unsigned groups[3], size[3];
+ 	unsigned threadgroupLength;   /* -setThreadgroupMemoryLength:atIndex:0 */
++	unsigned threadgroupLengths[8];   /* jackpotlte 0006: index 0..7 */
+ }
+ - (void)redwoodRetainReferences;
+ @end
+@@ -4295,7 +4317,63 @@
  			stage_in.index_buffer_index = (unsigned)[sd indexBufferIndex];
  		}
  	}
@@ -109,3 +138,48 @@ diff -ru a/redwoodmetal.m b/redwoodmetal.m
  	    ? mesa.compute_create_stage_in(_mesa, [air bytes], [air length],
  					   [[function name] UTF8String], &stage_in, &info,
  					   why, sizeof(why))
+@@ -6923,7 +7001,11 @@
+ 		 * through rwa_dispatch, and then a kernel with a set is refused by name
+ 		 * there and every offset is read as zero -- which is what an older library
+ 		 * did with one in any case, out loud. */
+-		int rc = mesa.dispatch_tg != NULL
++		int rc = mesa.dispatch_tgs != NULL
++			    ? mesa.dispatch_tgs([work->pipeline compute], &bindings, table,
++						work->count, work->groups, work->size,
++						work->threadgroupLengths, 8, why, sizeof(why))
++			    : mesa.dispatch_tg != NULL
+ 			    ? mesa.dispatch_tg([work->pipeline compute], &bindings, table,
+ 					       work->count, work->groups, work->size,
+ 					       work->threadgroupLength, why, sizeof(why))
+@@ -9768,6 +9850,7 @@
+ 	id _samplers[RW_MAX_BUFFERS];
+ 	unsigned _highest, _highestTexture, _highestSampler;
+ 	unsigned _threadgroupLength;
++	unsigned _threadgroupLengths[8];
+ 	BOOL _complained;
+ }
+ 
+@@ -9908,6 +9991,7 @@
+ 	work->size[1] = (unsigned)size.height;
+ 	work->size[2] = (unsigned)size.depth;
+ 	work->threadgroupLength = _threadgroupLength;
++	memcpy(work->threadgroupLengths, _threadgroupLengths, sizeof(_threadgroupLengths));
+ 	[_commandBuffer recordWork:work];
+ 	[work release];
+ }
+@@ -9944,10 +10028,13 @@
+ - (void)memoryBarrierWithScope:(NSUInteger)scope { (void)scope; }
+ - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
+ {
+-	/* index 0 is the one threadgroup argument the frontend takes (air_to_nir.c) */
++	/* jackpotlte 0006: indices 0..7 (rwa_dispatch_tgs); index 0 also as before */
++	if (index < 8) {
++		_threadgroupLengths[index] = (unsigned)length;
++	}
+ 	if (index == 0) {
+ 		_threadgroupLength = (unsigned)length;
+-	} else {
++	} else if (index >= 8) {
+ 		m2m_log('W', "ENC", "threadgroup memory at index %lu (%lu bytes) is not taken: "
+ 		         "only index 0 is\n", (unsigned long)index, (unsigned long)length);
+ 	}

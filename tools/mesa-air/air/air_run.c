@@ -2240,14 +2240,41 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
     * asked for none, so QuartzCore's APL kernels wrote their tg_mem through a zero-sized
     * workgroup-memory window and the Mali took a write fault at 0x80 (11-29, also with --zero).
     * AIR_RUN_TGMEM=N sets the bytes (default 16384; the Mali-G71 allows 32 KB). */
+   /* 12-01: several threadgroup buffers ([[threadgroup(0..7)]], nir_air.h tg_buffers):
+    * AIR_RUN_TGMEM=N[,N1,...] per index (default: 16384 shared evenly, 16-aligned); the
+    * bases of 1..7 go into the tg_base_ubo word as the Metal runtime does */
+   static uint32_t tg_base[8];
    for (unsigned i = 0; i < info->num_resources; i++) {
       if (info->resources[i].kind != AIR_RESOURCE_THREADGROUP_BUFFER)
          continue;
       const char *e = getenv("AIR_RUN_TGMEM");
-      unsigned v = e ? (unsigned)strtoul(e, NULL, 0) : 16384u;
-      grid.variable_shared_mem = v <= 32768u ? v : 32768u;
-      printf("air_run: %u bytes of threadgroup memory for its threadgroup buffer argument%s\n",
-             grid.variable_shared_mem, e ? " (AIR_RUN_TGMEM)" : "");
+      uint32_t used = info->tg_buffers ? info->tg_buffers : 1;
+      unsigned n = util_bitcount(used), total = 0, lens[8] = { 0 };
+      const char *p = e;
+      for (unsigned k = 0; k < 8; k++) {
+         if (!(used & (1u << k)))
+            continue;
+         unsigned v = ALIGN_POT(16384u / n, 16);
+         if (p && *p) {
+            v = (unsigned)strtoul(p, (char **)&p, 0);
+            if (*p == ',')
+               p++;
+         }
+         lens[k] = v;
+         tg_base[k] = info->threadgroup_bytes + total;
+         total += ALIGN_POT(v, 16);
+      }
+      grid.variable_shared_mem = total <= 32768u ? total : 32768u;
+      printf("air_run: %u bytes of threadgroup memory for %u threadgroup buffer argument%s%s\n",
+             grid.variable_shared_mem, n, n == 1 ? "" : "s", e ? " (AIR_RUN_TGMEM)" : "");
+      if (info->tg_base_ubo) {
+         struct pipe_constant_buffer word = { .user_buffer = tg_base, .buffer_size = sizeof(tg_base) };
+         pipe->set_constant_buffer(pipe, PIPE_SHADER_COMPUTE, info->tg_base_ubo - 1, false, &word);
+         for (unsigned k = 1; k < 8; k++)
+            if (used & (1u << k))
+               printf("air_run: threadgroup buffer %u: %u bytes at %u (constant buffer %u)\n", k,
+                      lens[k], tg_base[k], info->tg_base_ubo - 1);
+      }
       break;
    }
    printf("air_run: dispatching %ux%ux%u threads in one workgroup; %u device buffer%s bound, "
