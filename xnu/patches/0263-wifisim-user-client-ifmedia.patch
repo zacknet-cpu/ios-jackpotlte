@@ -1,0 +1,241 @@
+0263 (P23, try 46 follow-up): try 46 (0262) showed wifid idle with no IOServiceOpen and no
+Apple80211 ioctl. wifid RE: (1) __WiFiManagerCheckAirPortInterface accepts an interface only when
+SIOCGIFMEDIA (0xc02c6938) answers (ifm_current & 0xe0) == 0x80 = IFM_IEEE80211: en0 now answers
+IEEE80211|AUTO, IFM_AVALID. (2) IO80211 16.5 binds with IOServiceOpen on the interface service and
+sends each request as IOConnectCallStructMethod selector 0 (in 15408 bytes: u32 ioctl code at 0,
+struct apple80211req at 15368; out: the data) - no ioctl fallback. The service is now class
+A8WLANSimInterface with user client A8WLANSimUserClient handing requests to a5xelte_wifi.c, which
+answers DRIVER_VERSION (43, the bind's "sanity test") with "a8sim 0.1" and logs every request.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index e3fe1ae..df7b29e 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -43,6 +43,8 @@
+ #include <net/if_ether.h>
+ #include <net/ether_if_module.h>
+ #include <net/kpi_interface.h>
++#include <sys/sockio.h>
++#include <sys/proc.h>
+ 
+ /* bsd/net/if.c:3555 dispatches any IOCGROUP == 'i' ioctl to the interface. */
+ #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req)  */
+@@ -112,6 +114,8 @@ a5wifi_post_event(uint32_t code, const void *data, uint32_t length)
+  * truthful state is "power is off / not associated".  A request that would
+  * need the service is refused, not faked.
+  */
++static int a5wifi_set(struct apple80211req *req);
++
+ static int
+ a5wifi_get(struct apple80211req *req)
+ {
+@@ -130,6 +134,47 @@ a5wifi_get(struct apple80211req *req)
+ 	}
+ }
+ 
++/* 0263: IO80211 (16.5) binds through IOServiceOpen on the interface service and sends each
++ * request as IOConnectCallStructMethod(selector 0, in 15408 bytes: u32 ioctl code at 0,
++ * struct apple80211req at 15368; out: the request's data, e.g. 256 bytes for the
++ * DRIVER_VERSION (43) "sanity test"). The user client (IOKitBSDInit.cpp) hands the request
++ * and the output buffer here. Returns an errno; *outlen = bytes written to out. */
++int a5xelte_wifi_uc_req(int is_set, struct apple80211req *req, uint8_t *out, uint32_t outmax,
++    uint32_t *outlen);
++int
++a5xelte_wifi_uc_req(int is_set, struct apple80211req *req, uint8_t *out, uint32_t outmax,
++    uint32_t *outlen)
++{
++	static unsigned said;
++	int error;
++
++	*outlen = 0;
++	if (!is_set && req->req_type == 43 && out != NULL && outmax >= 8) {
++		/* DRIVER_VERSION: { u32 version; u16 string_len; char string[] } (apple80211_var.h) */
++		static const char v[] = "a8sim 0.1 (A8 2018, no radio)";
++		uint32_t n = (uint32_t)sizeof(v) - 1;
++		if (n > outmax - 6) {
++			n = outmax - 6;
++		}
++		bzero(out, outmax);
++		out[0] = 1;
++		out[4] = (uint8_t)n;
++		out[5] = (uint8_t)(n >> 8);
++		memcpy(out + 6, v, n);
++		*outlen = outmax;
++		error = 0;
++	} else {
++		error = is_set ? a5wifi_set(req) : a5wifi_get(req);
++	}
++	if (said < 2000) {
++		said++;
++		printf("A5XELTE WIFI: uc %s type %d value %d len %u out %u -> %d%s\n",
++		    is_set ? "set" : "get", req->req_type, req->req_val, req->req_len, outmax,
++		    error, error == EOPNOTSUPP ? " (not built)" : "");
++	}
++	return error;
++}
++
+ static int
+ a5wifi_set(struct apple80211req *req)
+ {
+@@ -174,6 +219,27 @@ a5wifi_if_ioctl(ifnet_t ifp __unused, unsigned long cmd, void *data)
+ 	case SIOCSA80211:
+ 	case SIOCGA80211:
+ 		break;
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64: {
++		/* 0263: wifid's __WiFiManagerCheckAirPortInterface takes an interface only when
++		 * SIOCGIFMEDIA answers (ifm_current & 0xe0) == 0x80 (IFM_IEEE80211). The 32- and
++		 * 64-bit requests share the fields up to ifm_count; no media list is given. */
++		struct a5wifi_mediareq {
++			char ifm_name[IFNAMSIZ];
++			int  ifm_current, ifm_mask, ifm_status, ifm_active, ifm_count;
++		} *m = (struct a5wifi_mediareq *)data;
++		static unsigned media_said;
++		m->ifm_current = 0x80;          /* IFM_IEEE80211 | IFM_AUTO */
++		m->ifm_mask = 0;
++		m->ifm_status = 0x1;            /* IFM_AVALID (IFM_ACTIVE once associated) */
++		m->ifm_active = 0x80;
++		m->ifm_count = 0;
++		if (media_said++ < 20) {
++			printf("A5XELTE WIFI: SIOCGIFMEDIA -> IEEE80211 (%s)\n",
++			    proc_best_name(current_proc()));
++		}
++		return 0;
++	}
+ 	default:
+ 		return EOPNOTSUPP;
+ 	}
+@@ -317,4 +383,13 @@ a5xelte_wifi_sim(void)
+ 	return 0;
+ }
+ 
++int a5xelte_wifi_uc_req(int is_set, void *req, void *out, unsigned int outmax, unsigned int *outlen);
++int
++a5xelte_wifi_uc_req(int is_set __unused, void *req __unused, void *out __unused,
++    unsigned int outmax __unused, unsigned int *outlen)
++{
++	*outlen = 0;
++	return 45;
++}
++
+ #endif  /* ARM64_BOARD_CONFIG_A5XELTE && JACKPOTLTE */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index c398f97..f718eba 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -670,6 +670,98 @@ do_reboot:
+ 	return true;
+ }
+ 
++#if defined(JACKPOTLTE)
++/* 0263 (P23): the Wi-Fi interface service wifid matches (IO80211InterfaceRole) and its user
++ * client. IO80211.framework 16.5 binds with IOServiceOpen and sends every Apple80211 request as
++ * IOConnectCallStructMethod selector 0: in = 15408 bytes (u32 ioctl code at 0, struct
++ * apple80211req at 15368), out = the request's data. Answered by bsd/dev/a5xelte_wifi.c. */
++#include <IOKit/IOUserClient.h>
++struct a8_apple80211req {
++	char     req_if_name[16];
++	int32_t  req_type;
++	int32_t  req_val;
++	uint32_t req_len;
++	uint64_t req_data __attribute__((aligned(8)));
++};
++extern "C" int a5xelte_wifi_uc_req(int is_set, struct a8_apple80211req *req, uint8_t *out,
++    uint32_t outmax, uint32_t *outlen);
++
++class A8WLANSimUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(A8WLANSimUserClient);
++public:
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(A8WLANSimUserClient, IOUserClient);
++
++IOReturn
++A8WLANSimUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch __unused, OSObject *target __unused, void *reference __unused)
++{
++	static unsigned said;
++	const uint32_t req_at = 15368;
++	struct a8_apple80211req req;
++	uint32_t cmd, outlen = 0;
++	const uint8_t *in = (const uint8_t *)args->structureInput;
++	uint32_t insize = args->structureInputSize;
++	uint8_t *out = (uint8_t *)args->structureOutput;
++	uint32_t outmax = args->structureOutputSize;
++
++	if (selector != 0 || in == NULL || insize < req_at + sizeof(req)) {
++		if (said++ < 40) {
++			printf("A5XELTE WIFI: uc selector %u in %u (struct %p) out %u: refused\n", selector,
++			    insize, in, outmax);
++		}
++		return kIOReturnUnsupported;
++	}
++	memcpy(&cmd, in, sizeof(cmd));
++	memcpy(&req, in + req_at, sizeof(req));
++	int error = a5xelte_wifi_uc_req((cmd & 0xff) == 200, &req, out, out ? outmax : 0, &outlen);
++	if (out != NULL) {
++		args->structureOutputSize = outlen;
++	}
++	if (args->scalarOutputCount >= 1) {
++		args->scalarOutput[0] = (uint64_t)(int64_t)req.req_val;
++	}
++	return error == 0 ? kIOReturnSuccess : (error == 45 /* EOPNOTSUPP */ ? kIOReturnUnsupported : kIOReturnError);
++}
++
++IOReturn
++A8WLANSimUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++class A8WLANSimInterface : public IOService
++{
++	OSDeclareDefaultStructors(A8WLANSimInterface);
++public:
++	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(A8WLANSimInterface, IOService);
++
++IOReturn
++A8WLANSimInterface::newUserClient(task_t owningTask, void *securityID __unused, UInt32 type,
++    OSDictionary *properties __unused, IOUserClient **handler)
++{
++	A8WLANSimUserClient *uc = OSTypeAlloc(A8WLANSimUserClient);
++	if (uc == NULL || !uc->initWithTask(owningTask, NULL, type) || !uc->attach(this) || !uc->start(this)) {
++		if (uc) {
++			uc->detach(this);
++			uc->release();
++		}
++		printf("A5XELTE WIFI: user client type %u: could not make one\n", (unsigned)type);
++		return kIOReturnNoMemory;
++	}
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++#endif /* JACKPOTLTE */
++
+ kern_return_t
+ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     dev_t * root, u_int32_t * oflags )
+@@ -826,7 +918,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		PE_parse_boot_argn("a8wifi", &wifi, sizeof(wifi));
+ 		if (sim || wifi) {
+ 			OSDictionary *props = OSDictionary::withCapacity(6);
+-			IOService *svc = OSTypeAlloc(IOService);
++			IOService *svc = OSTypeAlloc(A8WLANSimInterface);
+ 			OSString *role = OSString::withCString("Infrastructure");
+ 			OSString *ifn = OSString::withCString("en0");
+ 			OSString *pre = OSString::withCString("en");
+@@ -840,6 +932,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 				props->setObject("IOInterfaceUnit", unit);
+ 				if (svc->init(props)) {
+ 					svc->setName("A8WLANSimInterface");
++					svc->setProperty("IOUserClientClass", "A8WLANSimUserClient");
+ 					if (svc->attach(IOService::getServiceRoot())) {
+ 						svc->registerService();
+ 						ok = true;
