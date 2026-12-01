@@ -1,0 +1,211 @@
+0270: Bluetooth on the real radio, LISTEN-ONLY by default (a8btlisten=1; standing approval 12-01c): inquiry is
+answered as done, connect/accept/remote-name/LE create connection disallowed, advertising enables answered
+and never sent, Write Scan Enable rewritten to off, LE (extended) scan parameters forced passive. LE
+advertising reports counted (first 20 logged with RSSI only, never addresses). local-mac-address no
+longer all zeros when the SoC unique id reads 0: a locally administered address from a hash of the
+CHIPID block (never printed). Only with a8bt=1.
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index f8196b6..964aef5 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -468,8 +468,24 @@ a5bt_fill_bhcs(uint8_t *bhcs)
+ 		a5bt.address[4] = (uint8_t)(lap >> 8);
+ 		a5bt.address[5] = (uint8_t)lap;
+ 	}
++	if (id == 0) {
++		/* 0270: bluetoothd refuses an all-zero local-mac-address ("Not a valid MAC
++		 * address (all 00s)", try 32) and then crashes. With no unique id, a locally
++		 * administered unicast address made from a hash of the CHIPID block (stable per
++		 * phone, never printed); the chip keeps its own default (BHCS left 0). */
++		vm_offset_t c = ml_io_map(A5BT_CHIPID_PA, 0x1000);
++		uint64_t h = 0xcbf29ce484222325ull;
++		uint32_t k;
++		for (k = 0; c != 0 && k < 0x40; k += 4) {
++			h = (h ^ *(volatile uint32_t *)(c + k)) * 0x100000001b3ull;
++		}
++		for (k = 0; k < 6; k++) {
++			a5bt.address[k] = (uint8_t)(h >> (8 * k));
++		}
++		a5bt.address[0] = (uint8_t)((a5bt.address[0] & 0xfc) | 0x02);
++	}
+ 	printf("A5XELTE BT: device address %s\n",
+-	    id != 0 ? "from the SoC unique id" : "left 0 (no SoC unique id)");
++	    id != 0 ? "from the SoC unique id" : "made from the CHIPID block (no unique id; 0270)");
+ 	a5bt_mb();
+ }
+ 
+@@ -659,6 +675,8 @@ static struct {
+ 	kern_ctl_ref      ctl;
+ 	volatile uint32_t unit;         /* the connected client, 0: none */
+ 	bool              vendor_on;    /* a8btvendor=1 */
++	bool              listen_only;  /* 0270: a8btlisten (default 1): nothing that transmits */
++	uint32_t          adv_reports, adv_logged, blocked;
+ 	uint8_t           tx[A5H4_TX_MAX];      /* bluetoothd's bytes, not yet a packet */
+ 	uint32_t          tx_len;
+ 	uint8_t           rx[5 + A5BT_ACL_BUF_STRIDE];  /* one packet up (poll thread) */
+@@ -718,6 +736,24 @@ a5h4_log_event(const uint8_t *e, uint32_t len)
+ 		    "LMP %u sub 0x%04x, manufacturer %u\n", e[6], e[7],
+ 		    e[8] | (e[9] << 8), e[10], e[13] | (e[14] << 8), e[11] | (e[12] << 8));
+ 	}
++	/* 0270: LE Advertising Reports (meta 0x3e, sub 0x02 legacy / 0x0d extended): counted; the
++	 * first 20 logged with their RSSI only -- other people's device addresses are never printed */
++	if (len >= 5 && e[1] == 0x3e && (e[3] == 0x02 || e[3] == 0x0d)) {
++		a5h4.adv_reports++;
++		if (a5h4.adv_logged < 20 && e[3] == 0x02 && len >= 6) {
++			uint32_t dl = len >= 14 ? e[13] : 0;
++			int8_t rssi = (len > 14 + dl) ? (int8_t)e[14 + dl] : 0;
++			a5h4.adv_logged++;
++			printf("A5XELTE BT: < LE advertising report #%u (%u in the event), rssi %d dBm\n",
++			    a5h4.adv_reports, e[4], rssi);
++		} else if (a5h4.adv_logged < 20) {
++			a5h4.adv_logged++;
++			printf("A5XELTE BT: < LE extended advertising report #%u\n", a5h4.adv_reports);
++		} else if ((a5h4.adv_reports % 500) == 0) {
++			printf("A5XELTE BT: %u LE advertising reports so far\n", a5h4.adv_reports);
++		}
++		return;
++	}
+ 	if (a5h4.logged_evts >= A5H4_LOG_MAX) {
+ 		return;
+ 	}
+@@ -1129,9 +1165,126 @@ a5h4_tx_acl(const uint8_t *a, uint32_t len)
+ 	}
+ }
+ 
++/* 0270: answers a command here, as the controller would: Command Complete (status, plus
++ * zeroed return bytes) or Command Status. */
+ static void
+-a5h4_tx_packet(const uint8_t *b, uint32_t n)
++a5h4_answer(uint16_t op, uint8_t status, bool as_status, uint32_t extra)
++{
++	uint8_t ev[16];
++	uint32_t n, tries;
++
++	bzero(ev, sizeof(ev));
++	ev[0] = 0x04;
++	if (as_status) {
++		ev[1] = 0x0f; ev[2] = 4; ev[3] = status; ev[4] = 1; ev[5] = (uint8_t)op; ev[6] = (uint8_t)(op >> 8);
++		n = 7;
++	} else {
++		if (extra > 8) {
++			extra = 8;
++		}
++		ev[1] = 0x0e; ev[2] = (uint8_t)(4 + extra); ev[3] = 1; ev[4] = (uint8_t)op; ev[5] = (uint8_t)(op >> 8);
++		ev[6] = status;
++		n = 7 + extra;
++	}
++	for (tries = 0; a5h4_up(ev, n) == ENOBUFS && tries < 500; tries++) {
++		a5bt_sleep_ms(2);
++	}
++}
++
++/* 0270: LISTEN-ONLY (a8btlisten=1, the default; standing approval 12-01c: unattended radio tries
++ * may load the firmware, init the controller and run a PASSIVE LE scan, nothing that transmits).
++ * Returns true when the command was answered here and must not reach the chip; may rewrite the
++ * parameters of one it lets through (a scan made passive, page/inquiry scan off). */
++static bool
++a5h4_listen_guard(uint8_t *b, uint32_t n)
+ {
++	uint16_t op = (uint16_t)(b[1] | (b[2] << 8));
++	uint8_t plen = n > 3 ? b[3] : 0;
++	const char *what = NULL;
++	bool answered = true;
++
++	switch (op) {
++	case 0x0401:    /* Inquiry: sends ID packets -> status ok, then Inquiry Complete */
++		a5h4_answer(op, 0x00, true, 0);
++		{
++			uint8_t ic[4] = { 0x04, 0x01, 0x01, 0x00 };
++			(void)a5h4_up(ic, sizeof(ic));
++		}
++		what = "inquiry (answered: done, nothing found)";
++		break;
++	case 0x0405:    /* Create Connection */
++	case 0x0409:    /* Accept Connection Request */
++	case 0x0419:    /* Remote Name Request (pages) */
++	case 0x200d:    /* LE Create Connection */
++	case 0x2043:    /* LE Extended Create Connection */
++		a5h4_answer(op, 0x0c, true, 0);   /* Command Disallowed */
++		what = "connect/page (disallowed)";
++		break;
++	case 0x200a:    /* LE Set Advertising Enable */
++	case 0x2039:    /* LE Set Extended Advertising Enable */
++	case 0x2040:    /* LE Set Periodic Advertising Enable */
++		if (plen >= 1 && b[4] != 0) {
++			a5h4_answer(op, 0x00, false, 0);
++			what = "advertising enable (answered, not sent)";
++		} else {
++			answered = false;
++		}
++		break;
++	case 0x0c1a:    /* Write Scan Enable: page/inquiry scan would answer others -> off */
++		if (plen >= 1 && b[4] != 0) {
++			b[4] = 0;
++			what = "page/inquiry scan (rewritten to off)";
++		}
++		answered = false;
++		break;
++	case 0x200b:    /* LE Set Scan Parameters: scan type 1 (active, sends SCAN_REQ) -> 0 */
++		if (plen >= 1 && b[4] != 0) {
++			b[4] = 0;
++			what = "LE scan made passive";
++		}
++		answered = false;
++		break;
++	case 0x2041: {  /* LE Set Extended Scan Parameters: own, filter, phys, then per phy type/int/win */
++		uint32_t k, phys = plen >= 3 ? b[6] : 0, cnt = 0;
++		for (k = 0; k < 8; k++) {
++			if ((phys & (1u << k)) && 7 + cnt * 5 < n) {
++				if (b[7 + cnt * 5] != 0) {
++					b[7 + cnt * 5] = 0;
++					what = "LE extended scan made passive";
++				}
++				cnt++;
++			}
++		}
++		answered = false;
++		break;
++	}
++	default:
++		answered = false;
++		break;
++	}
++	if (what != NULL) {
++		a5h4.blocked++;
++		if (a5h4.blocked <= 40) {
++			printf("A5XELTE BT: listen-only: 0x%04x %s\n", op, what);
++		}
++	}
++	return answered;
++}
++
++static void
++a5h4_tx_packet(const uint8_t *b0, uint32_t n)
++{
++	uint8_t bc[A5H4_TX_MAX];
++	const uint8_t *b = b0;
++
++	if (b0[0] == 0x01 && a5h4.listen_only && n <= sizeof(bc)) {
++		memcpy(bc, b0, n);
++		if (a5h4_listen_guard(bc, n)) {
++			a5h4.cmds++;
++			return;
++		}
++		b = bc;
++	}
+ 	if (b[0] == 0x01) {
+ 		uint16_t op = (uint16_t)(b[1] | (b[2] << 8));
+ 
+@@ -1307,6 +1460,11 @@ a5h4_start(void)
+ 
+ 	(void)PE_parse_boot_argn("a8btvendor", &v, sizeof(v));
+ 	a5h4.vendor_on = v != 0;
++	v = 1;
++	(void)PE_parse_boot_argn("a8btlisten", &v, sizeof(v));
++	a5h4.listen_only = v != 0;
++	printf("A5XELTE BT: listen-only %s (a8btlisten)\n", a5h4.listen_only ? "ON: no inquiry, connect, "
++	    "advertising or active scan reaches the chip" : "off");
+ 	lck_mtx_lock(&a5h4_lock);
+ 	a5h4.free_scan = a5bt_rd32(a5bt.proto, A5BT_H_ACL_FREE_READ) % A5BT_ACL_FREE_SLOTS;
+ 	lck_mtx_unlock(&a5h4_lock);
