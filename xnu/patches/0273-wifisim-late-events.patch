@@ -1,0 +1,56 @@
+0273: Wi-Fi sim: the 802.11 events of a join/leave (SSID/BSSID/LINK changed, ASSOC_DONE) are posted from the
+thread call 200 ms after the request returns (with the en0 address change): inside ASSOCIATE they came
+before IO80211 waited for them and Apple80211Associate returned -3905 (try 28) although the join had happened.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index dda1a69..67ca716 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -50,6 +50,7 @@
+ #include <netinet/in.h>
+ #include <sys/kpi_socket.h>
+ #include <kern/thread_call.h>
++#include <kern/clock.h>
+ 
+ /* bsd/net/if.c:3555 dispatches any IOCGROUP == 'i' ioctl to the interface. */
+ #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req)  */
+@@ -390,6 +391,12 @@ a5wifi_addr_work(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 	bool up = a5wifi.assoc;
+ 	errno_t err = 0;
+ 
++	a5wifi_post_event(2, NULL, 0);
++	a5wifi_post_event(3, NULL, 0);
++	a5wifi_post_event(4, NULL, 0);
++	if (up) {
++		a5wifi_post_event(9, NULL, 0);
++	}
+ 	if (a5wifi.ifp == NULL) {
+ 		return;
+ 	}
+@@ -433,12 +440,9 @@ a5wifi_join(bool up)
+ 		ifnet_set_flags(a5wifi.ifp, up ? IFF_RUNNING : 0, IFF_RUNNING);
+ 		dlil_post_msg(a5wifi.ifp, KEV_DL_SUBCLASS, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF, NULL, 0, FALSE);
+ 	}
+-	a5wifi_post_event(2, NULL, 0);
+-	a5wifi_post_event(3, NULL, 0);
+-	a5wifi_post_event(4, NULL, 0);
+-	if (up) {
+-		a5wifi_post_event(9, NULL, 0);
+-	}
++	/* 0273: the 802.11 events go out from the thread call (a5wifi_addr_work), 200 ms after the
++	 * request returns: posted here, inside ASSOCIATE, they came before IO80211 waited for them and
++	 * Apple80211Associate timed out (-3905, try 28) although the join had happened */
+ 	printf("A5XELTE WIFI: %s the simulated network A8-SIM%s\n", up ? "joined" : "left",
+ 	    changed ? "" : " (no change)");
+ 	if (changed) {
+@@ -446,7 +450,9 @@ a5wifi_join(bool up)
+ 			a5wifi_addr_call = thread_call_allocate(a5wifi_addr_work, NULL);
+ 		}
+ 		if (a5wifi_addr_call != NULL) {
+-			thread_call_enter(a5wifi_addr_call);
++			uint64_t dl;
++			clock_interval_to_deadline(200, NSEC_PER_MSEC, &dl);
++			thread_call_enter_delayed(a5wifi_addr_call, dl);
+ 		}
+ 	}
+ }
