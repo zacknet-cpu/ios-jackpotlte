@@ -1,0 +1,108 @@
+0254 (P12b sensors, try 37 follow-up): try 37 (0251h) had every sensor on and streaming with 0 hub
+timeouts, but proximity (type 8) reported nothing while covered, and 300 frames were "unparsed".
+(1) As the vendor's enable_sensor: CMD_SETVALUE type 8 sub PROXIMITY_THRESHOLD (30) with the A530W
+device tree's 55/40/250/130 right before the proximity ADD. (2) ssp_parse reads the other record
+kinds of the vendor's parse_dataframe instead of dropping the rest of the frame: 0x01 library
+(u16 len), 0x03 MCU debug text (u8 len, first 16 printed as "[M]"), 0x05 meta (2), 0x08 gyro cal
+(6), 0x0f callstack (u8 len); the first 8 frames it still cannot read are logged with their bytes.
+
+--- a/bsd/dev/jackpotlte_ssp.c
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -391,6 +391,8 @@ ssp_print_sample(uint8_t type, const uint8_t *s, uint32_t dt)
+ 	}
+ }
+ 
++static uint32_t ssp_mcu_msgs, ssp_unparsed_logged;   /* 0254: log limits */
++
+ /* one data frame: len bytes in ssp.frame, all bounds checked */
+ static void
+ ssp_parse(uint32_t len)
+@@ -413,6 +415,10 @@ ssp_parse(uint32_t len)
+ 			sz = type < 32 ? ssp_sample_size[type] : 0u;
+ 			if (sz == 0 || count == 0 || (uint64_t)count * (sz + 4u) > (uint64_t)(len - p)) {
+ 				ssp.unparsed++;
++				if (ssp_unparsed_logged++ < 8) {
++					printf("JACKPOTLTE SSP: unparsed samples type %u count %u size %u, %u bytes left of %u\n",
++					    type, count, sz, len - p, len);
++				}
+ 				break;
+ 			}
+ 			for (i = 0; i < count; i++) {
+@@ -429,12 +435,58 @@ ssp_parse(uint32_t len)
+ 				}
+ 				p += sz + 4u;
+ 			}
++		} else if (ins == 0x01 && len - p >= 2) {
++			/* 0254: LIBRARY_DATA, u16 length + body (vendor parse_dataframe) */
++			uint32_t l = (uint32_t)ssp.frame[p] | ((uint32_t)ssp.frame[p + 1] << 8);
++
++			p += 2;
++			if (l > len - p) {
++				ssp.unparsed++;
++				break;
++			}
++			p += l;
++		} else if (ins == 0x03 && len - p >= 1) {
++			/* 0254: DEBUG_DATA, u8 length + text (print_mcu_debug) */
++			uint32_t l = ssp.frame[p++];
++
++			if (l == 0 || l > len - p) {
++				ssp.unparsed++;
++				break;
++			}
++			if (ssp_mcu_msgs++ < 16) {
++				char t[80];
++				uint32_t k = l < sizeof(t) - 1 ? l : (uint32_t)sizeof(t) - 1;
++
++				memcpy(t, &ssp.frame[p], k);
++				t[k] = 0;
++				printf("JACKPOTLTE SSP: [M] %s\n", t);
++			}
++			p += l;
++		} else if (ins == 0x05 && len - p >= 2) {
++			p += 2;             /* 0254: META_DATA (what, sensor): a flush finished */
++		} else if (ins == 0x08 && len - p >= 6) {
++			p += 6;             /* 0254: GYRO_CAL, three s16 (not saved) */
++		} else if (ins == 0x0f && len - p >= 1) {
++			uint32_t l = ssp.frame[p++];   /* 0254: CALLSTACK, u8 size + words */
++
++			if (l > len - p) {
++				ssp.unparsed++;
++				break;
++			}
++			p += l;
+ 		} else {
+ 			if (ins == 0x07) {
+ 				printf("JACKPOTLTE SSP: MCU says RESET (0248: start again, as the vendor's refresh_task)\n");
+ 				ssp_reinit = true;
+ 			}
+-			ssp.unparsed++;     /* other records: length rules not read yet, stop */
++			ssp.unparsed++;     /* other records (0x06 time sync, 0xdd dump): stop */
++			if (ssp_unparsed_logged++ < 8) {
++				printf("JACKPOTLTE SSP: unparsed record 0x%02x at %u of %u: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    ins, p - 1, len, ssp.frame[0], len > 1 ? ssp.frame[1] : 0,
++				    len > 2 ? ssp.frame[2] : 0, len > 3 ? ssp.frame[3] : 0,
++				    len > 4 ? ssp.frame[4] : 0, len > 5 ? ssp.frame[5] : 0,
++				    len > 6 ? ssp.frame[6] : 0, len > 7 ? ssp.frame[7] : 0);
++			}
+ 			break;
+ 		}
+ 	}
+@@ -595,6 +647,17 @@ ssp_request(uint32_t cmd, uint32_t type, uint32_t ms)
+ 	uint8_t v[8];
+ 	int r;
+ 
++	if (cmd == CMD_ADD && type == 8) {
++		/* 0254: as the vendor's enable_sensor (ssp_sysfs.c): the proximity thresholds
++		 * go to the hub right before its ADD (CMD_SETVALUE, PROXIMITY_THRESHOLD = 30;
++		 * hi, low, detect hi, detect low as bytes). A530W device tree
++		 * (exynos7885-jackpotlte_can_open_0x.dts): 55, 40, 250, 130. Without them try 37's
++		 * proximity was on but never reported. */
++		static const uint8_t th[4] = { 55, 40, 250, 130 };
++		int tr = ssp_cmd(CMD_SETVALUE, 8, 30, th, sizeof(th), NULL, 0);
++
++		printf("JACKPOTLTE SSP: proximity thresholds 55/40/250/130 -> %d\n", tr);
++	}
+ 	if (cmd == CMD_ADD) {
+ 		ssp_le32(v, ms);
+ 		ssp_le32(v + 4, 0);
