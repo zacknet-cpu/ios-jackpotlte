@@ -1,0 +1,45 @@
+0256 (tries 37-39 follow-up): (1) SSP: after AP_RESUME also CMD_SETVALUE TYPE_MCU LCD_ON (sub 5), as
+Android does when the screen wakes (convert_ap_status); proximity never reported without it even
+with the thresholds (0254). (2) NCM: NCM blocks in either direction in the last ~2 s keep the gadget
+thread at 1 ms polls; the 20 ms quiet polls held TCP ACKs back (try 39: phone -> PC 0.54 MB/s,
+PC -> phone 8.1 MB/s).
+
+199d2d1 upto0255-msos
+--- a/bsd/dev/a5xelte_usb.c
++++ b/bsd/dev/a5xelte_usb.c
+@@ -3082,6 +3082,21 @@ a8g_thread(void *arg __unused, wait_result_t wr __unused)
+ 				    a8_usb_rd(a8g.dwc, A8_DSTS));
+ 			}
+ 		}
++		/* 0256: NCM traffic in the last ~2 s keeps the 1 ms polls (try 39: the
++		 * 20 ms quiet polls held TCP ACKs back, phone -> PC ran at 0.54 MB/s) */
++		{
++			static uint64_t ncm_seen;
++			static uint64_t ncm_last_rx, ncm_last_tx;
++
++			if (a8n.rx_ntbs != ncm_last_rx || a8n.tx_ntbs != ncm_last_tx) {
++				ncm_last_rx = a8n.rx_ntbs;
++				ncm_last_tx = a8n.tx_ntbs;
++				clock_interval_to_deadline(2, NSEC_PER_SEC, &ncm_seen);
++			}
++			if (ncm_seen != 0 && mach_absolute_time() < ncm_seen) {
++				quiet = 0;
++			}
++		}
+ 		busy = count != 0 || a8g.tx_busy || a8s_rx_held || a8s_qhead != a8s_qtail ||
+ 		    a8n.tx_busy || a8n.txq_count != 0 ||
+ 		    (a8g.configured && a8g.host_open && a5xelte_log_position() != a8g.log_pos);
+--- a/bsd/dev/jackpotlte_ssp.c
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -620,6 +620,11 @@ ssp_start(void)
+ 	if (ssp_cmd(CMD_SETVALUE, TYPE_MCU, SUB_AP_RESUME, NULL, 0, NULL, 0) < 0) {
+ 		printf("JACKPOTLTE SSP: no answer to AP_RESUME (carrying on)\n");
+ 	}
++	/* 0256: Android also says LCD_ON (sub 5) when the screen wakes (ssp_iio.c /
++	 * convert_ap_status); try 37-39's proximity never reported without it. Once here
++	 * (the screen is on at boot and while iOS runs it; no LCD_OFF sent yet). */
++	printf("JACKPOTLTE SSP: LCD_ON -> %d\n",
++	    ssp_cmd(CMD_SETVALUE, TYPE_MCU, 5, NULL, 0, NULL, 0));
+ 	printf("JACKPOTLTE SSP: rev %u, sensors 0x%llx\n", ssp.rev, (unsigned long long)ssp.mask);
+ 	return true;
+ }
