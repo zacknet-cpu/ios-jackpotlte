@@ -22,6 +22,32 @@ extern unsigned int sleep(unsigned int s);
 #define P(...) do { char b_[1200]; int n_ = snprintf(b_, sizeof(b_), __VA_ARGS__); \
 	if (n_ > 0) write(1, b_, (unsigned long)(n_ < (int)sizeof(b_) ? n_ : (int)sizeof(b_) - 1)); } while (0)
 
+struct sockaddr { unsigned char sa_len, sa_family; char sa_data[14]; };
+struct ifaddrs { struct ifaddrs *ifa_next; char *ifa_name; unsigned int ifa_flags; struct sockaddr *ifa_addr,
+	*ifa_netmask, *ifa_dstaddr; void *ifa_data; };
+extern int getifaddrs(struct ifaddrs **);
+
+/* 12-01: every address of en0 (configd's: DHCP, then a 169.254 link-local one) */
+static void
+addrs(void)
+{
+	struct ifaddrs *a = 0, *i;
+	if (getifaddrs(&a)) {
+		P("a8wifi: getifaddrs failed\n");
+		return;
+	}
+	for (i = a; i; i = i->ifa_next) {
+		if (!i->ifa_name || strcmp(i->ifa_name, "en0") || !i->ifa_addr)
+			continue;
+		unsigned char *d = (unsigned char *)i->ifa_addr->sa_data;
+		if (i->ifa_addr->sa_family == 2)
+			P("a8wifi: en0 inet %u.%u.%u.%u flags 0x%x\n", d[2], d[3], d[4], d[5], i->ifa_flags);
+		else
+			P("a8wifi: en0 family %u flags 0x%x\n", i->ifa_addr->sa_family, i->ifa_flags);
+	}
+}
+
+
 static CFStringRef (*cfstr)(void *, const char *, unsigned);
 static CFStringRef (*cfdesc)(CFTypeRef);
 static unsigned char (*cfgetc)(CFStringRef, char *, CFIndex, unsigned);
@@ -45,6 +71,10 @@ int
 main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "all";
+	if (!strcmp(mode, "addr")) {
+		addrs();
+		return 0;
+	}
 	void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 2);
 	void *io = dlopen("/System/Library/PrivateFrameworks/IO80211.framework/IO80211", 2);
 	if (!cf || !io) {
@@ -126,6 +156,7 @@ main(int argc, char **argv)
 	}
 	if (close_)
 		close_(h);
+	addrs();
 	P("a8wifi: done\n");
 	return 0;
 }
