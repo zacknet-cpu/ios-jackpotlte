@@ -3764,9 +3764,15 @@ find_linked_function(struct air_ctx *c, const struct air_function *f,
    *lf = NULL;
    const char *n = f->base.name;
    size_t len = n ? strlen(n) : 0;
-   if (len <= sizeof(suffix) - 1 || strcmp(n + len - (sizeof(suffix) - 1), suffix))
+   /* 12-01: a declaration without the suffix is looked up too: a stitched
+    * function (built from a graph as its own module) calls the library's
+    * helpers (read_f, setupCoordSizeSrc0, ...) by their plain names, and those
+    * helpers are linked alongside it. */
+   size_t base = len;
+   if (len > sizeof(suffix) - 1 && !strcmp(n + len - (sizeof(suffix) - 1), suffix))
+      base = len - (sizeof(suffix) - 1);
+   if (!base)
       return true;
-   size_t base = len - (sizeof(suffix) - 1);
    for (unsigned l = 0; l < c->num_linked; l++) {
       const struct air_linked_function *d = &c->options->linked[l];
       if (strlen(d->name) != base || strncmp(d->name, n, base))

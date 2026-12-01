@@ -583,6 +583,7 @@ unsized_buffer_bytes(void)
  *   shuffle:  [0] lane  [1] shuffle(idx, (lane + 1) & 3)  [2] shuffle(idx, 0)  [3..7] idx */
 static const char *selftest;
 static const char *links[8];
+
 static unsigned num_links;
 static bool finish_or_say_why(struct pipe_screen *screen, struct pipe_context *pipe,
                               const char *what);
@@ -2386,6 +2387,45 @@ say_faults(void)
 }
 #endif
 
+/* AIR_RUN_FC=INDEX=VALUE[,...] applied to the pipeline's function constants (12-01: a
+ * function of its own, run after the linked modules' constants are merged in) */
+static void
+apply_fc_env(struct air_constant_value *fc, unsigned num_fc)
+   {
+   const char *e = getenv("AIR_RUN_FC");
+   while (e && *e) {
+      unsigned idx;
+      unsigned long long val;
+      int used = 0;
+      if (sscanf(e, "%u=%lli%n", &idx, &val, &used) != 2 || used <= 0)
+         break;
+      /* 11-29: INDEX=W0:W1[:W2:W3] gives a wide constant its further 64-bit words */
+      unsigned long long more[3] = { 0 };
+      for (unsigned m = 0; m < 3 && e[used] == ':'; m++) {
+         int u2 = 0;
+         if (sscanf(e + used + 1, "%lli%n", &more[m], &u2) != 1 || u2 <= 0)
+            break;
+         used += 1 + u2;
+      }
+      bool found = false;
+      for (unsigned k = 0; k < num_fc; k++)
+         if (fc[k].index == idx) {
+            fc[k].bits = (uint64_t)val;
+            for (unsigned m = 0; m < 3; m++)
+               fc[k].more[m] = more[m];
+            fc[k].undefined = false;
+            found = true;
+            printf("air_run: function constant %u (%s) = %llu (AIR_RUN_FC)\n", idx,
+                   fc[k].name ? fc[k].name : "?", val);
+         }
+      if (!found)
+         printf("air_run: AIR_RUN_FC: this shader has no function constant %u\n", idx);
+      e += used;
+      if (*e == ',')
+         e++;
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2605,40 +2645,6 @@ main(int argc, char **argv)
     * function constants (default 0 for each). 11-29: AV1SW BlitLumaKernel_Uint shifts its
     * texel by kBitDepth == 8 ? 0 : 16 - kBitDepth (function constant 1), so with the default
     * 0 it shifts by 16 and a 16-bit result is 0 -- the zeros the Mali-G71 wrote were right. */
-   {
-      const char *e = getenv("AIR_RUN_FC");
-      while (e && *e) {
-         unsigned idx;
-         unsigned long long val;
-         int used = 0;
-         if (sscanf(e, "%u=%lli%n", &idx, &val, &used) != 2 || used <= 0)
-            break;
-         /* 11-29: INDEX=W0:W1[:W2:W3] gives a wide constant its further 64-bit words */
-         unsigned long long more[3] = { 0 };
-         for (unsigned m = 0; m < 3 && e[used] == ':'; m++) {
-            int u2 = 0;
-            if (sscanf(e + used + 1, "%lli%n", &more[m], &u2) != 1 || u2 <= 0)
-               break;
-            used += 1 + u2;
-         }
-         bool found = false;
-         for (unsigned k = 0; k < num_fc; k++)
-            if (fc[k].index == idx) {
-               fc[k].bits = (uint64_t)val;
-               for (unsigned m = 0; m < 3; m++)
-                  fc[k].more[m] = more[m];
-               fc[k].undefined = false;
-               found = true;
-               printf("air_run: function constant %u (%s) = %llu (AIR_RUN_FC)\n", idx,
-                      fc[k].name ? fc[k].name : "?", val);
-            }
-         if (!found)
-            printf("air_run: AIR_RUN_FC: this shader has no function constant %u\n", idx);
-         e += used;
-         if (*e == ',')
-            e++;
-      }
-   }
    /* A kernel's [[stage_in]] needs the pipeline's stage-input descriptor, which
     * Metal gives at pipeline creation and air_run has no API for. This one is
     * representative, for measuring that such kernels compile: attribute n is read
@@ -2718,6 +2724,23 @@ main(int argc, char **argv)
       };
       fprintf(stderr, "air_run: linked %s as %s\n", fname, alias ? alias : fname);
    }
+   /* 12-01: Metal's function constants belong to the pipeline: a linked function
+    * (MPSCore's read_f, setupCoordSizeSrc0, ...) reads the same ones by index, so
+    * each linked module's constants join the list (first one per index wins) */
+   for (unsigned l = 0; l < num_linked; l++) {
+      struct air_constant_value *lfc;
+      unsigned nl = air_module_function_constants(ctx, linked[l].bitcode, linked[l].size, &lfc);
+      for (unsigned j = 0; j < nl; j++) {
+         bool have = false;
+         for (unsigned k = 0; k < num_fc; k++)
+            have |= fc[k].index == lfc[j].index;
+         if (have)
+            continue;
+         fc = reralloc(ctx, fc, struct air_constant_value, num_fc + 1);
+         fc[num_fc++] = lfc[j];
+      }
+   }
+   apply_fc_env(fc, num_fc);
    struct air_to_nir_options air_options = { .constants = fc, .num_constants = num_fc,
                                             .library_wrapper = want_library,
                                             .stage_in = &stage_in,

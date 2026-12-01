@@ -1,0 +1,111 @@
+JackpotlteMetal 0006: MTLLinkedFunctions -> rwa_compute_create_linked (P13 function stitching L1 in the runtime, 12-01).
+
+functions + privateFunctions of a compute pipeline's linkedFunctions are passed to libredwoodair as linked
+modules (each MTLFunction's bitcode, by name); binaryFunctions refused by name; an older library
+without rwa_compute_create_linked refuses a pipeline with linked functions by name.
+
+diff -ru a/redwoodmetal.m b/redwoodmetal.m
+--- a/redwoodmetal.m	2026-12-01 13:31:55.513334379 -0500
++++ b/redwoodmetal.m	2026-12-01 13:32:21.400131125 -0500
+@@ -204,6 +204,15 @@
+  * descriptor's two arrays, Metal's numbers: MTLAttributeFormat, MTLStepFunction,
+  * MTLIndexType. */
+ #define RWA_MAX_STAGE_IN 31
++/* jackpotlte 0006: air_metal.h's rwa_linked_function (12-01), same shape */
++#define RWA_MAX_LINKED 64
++struct rwa_linked_function {
++	const char *name;
++	const char *function;
++	const void *bitcode;
++	size_t size;
++};
++
+ struct rwa_stage_in {
+ 	struct { unsigned format, offset, buffer_index; } attribute[RWA_MAX_STAGE_IN];
+ 	struct { unsigned stride, step_function, step_rate; } layout[RWA_MAX_STAGE_IN];
+@@ -511,6 +520,12 @@
+ 						       const struct rwa_stage_in *,
+ 						       struct rwa_compute_info *, char *,
+ 						       size_t);
++	/* jackpotlte 0006: MTLLinkedFunctions (NULL in an older library: a pipeline with
++	 * linked functions is then refused by name) */
++	struct rwa_compute *(*compute_create_linked)(struct rwa_device *, const void *, size_t,
++						     const char *, const struct rwa_stage_in *,
++						     const struct rwa_linked_function *, unsigned,
++						     struct rwa_compute_info *, char *, size_t);
+ 	struct rwa_texture *(*texture_create)(struct rwa_device *,
+ 					      const struct rwa_texture_shape *, char *, size_t);
+ 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
+@@ -615,6 +630,7 @@
+ 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
+ 	*(void **)&mesa.compute_create_stage_in = dlsym(mesa.handle,
+ 						      "rwa_compute_create_stage_in");
++	*(void **)&mesa.compute_create_linked = dlsym(mesa.handle, "rwa_compute_create_linked");
+ 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
+ 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
+ 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
+@@ -4295,7 +4311,63 @@
+ 			stage_in.index_buffer_index = (unsigned)[sd indexBufferIndex];
+ 		}
+ 	}
+-	struct rwa_compute *compute = has_stage_in
++	/* jackpotlte 0006: MTLLinkedFunctions. functions + privateFunctions become the
++	 * library's linked modules (each MTLFunction's own bitcode, by its name);
++	 * binaryFunctions (machine code from another compiler) are refused by name. The
++	 * NSData objects are held in `keep` until the compile returns. */
++	struct rwa_linked_function linked[RWA_MAX_LINKED];
++	unsigned num_linked = 0;
++	NSMutableArray *keep = [NSMutableArray array];
++	id lfs = (descriptor != nil && [descriptor respondsToSelector:@selector(linkedFunctions)])
++	    ? [descriptor performSelector:@selector(linkedFunctions)] : nil;
++	if (lfs != nil) {
++		id bin = [lfs respondsToSelector:@selector(binaryFunctions)]
++		    ? [lfs performSelector:@selector(binaryFunctions)] : nil;
++		if ([bin count]) {
++			return [self fail:error with:@"MTLLinkedFunctions.binaryFunctions (machine code "
++						     @"from another compiler) cannot be linked here"];
++		}
++		NSMutableArray *all = [NSMutableArray array];
++		SEL lists[2] = { @selector(functions), @selector(privateFunctions) };
++		for (unsigned s = 0; s < 2; s++) {
++			id list = [lfs respondsToSelector:lists[s]] ? [lfs performSelector:lists[s]] : nil;
++			if (list != nil) {
++				[all addObjectsFromArray:list];
++			}
++		}
++		for (id f in all) {
++			if (num_linked == RWA_MAX_LINKED) {
++				return [self fail:error with:@"more than 64 linked functions"];
++			}
++			if (![f respondsToSelector:bitcode] || ![f respondsToSelector:@selector(name)]) {
++				return [self fail:error with:[NSString stringWithFormat:
++				    @"linked function %@ has no bitcode this driver can read",
++				    NSStringFromClass([f class])]];
++			}
++			NSData *lb = ((NSData *(*)(id, SEL))objc_msgSend)(f, bitcode);
++			NSString *ln = [f name];
++			if (lb == nil || [lb length] == 0 || ln == nil) {
++				return [self fail:error with:[NSString stringWithFormat:
++				    @"linked function %@ has no bitcode", ln ?: @"?"]];
++			}
++			[keep addObject:lb];
++			[keep addObject:ln];
++			linked[num_linked++] = (struct rwa_linked_function){
++				.name = [ln UTF8String], .function = [ln UTF8String],
++				.bitcode = [lb bytes], .size = [lb length],
++			};
++		}
++	}
++	if (num_linked && mesa.compute_create_linked == NULL) {
++		return [self fail:error with:@"this libredwoodair.dylib predates linked functions "
++					     @"(rwa_compute_create_linked)"];
++	}
++	struct rwa_compute *compute = num_linked
++	    ? mesa.compute_create_linked(_mesa, [air bytes], [air length],
++					 [[function name] UTF8String],
++					 has_stage_in ? &stage_in : NULL, linked, num_linked,
++					 &info, why, sizeof(why))
++	    : has_stage_in
+ 	    ? mesa.compute_create_stage_in(_mesa, [air bytes], [air length],
+ 					   [[function name] UTF8String], &stage_in, &info,
+ 					   why, sizeof(why))

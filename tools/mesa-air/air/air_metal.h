@@ -157,6 +157,31 @@ struct rwa_compute *rwa_compute_create_stage_in(struct rwa_device *device,
 						char *why, size_t why_size);
 
 /*
+ * 12-01: MTLLinkedFunctions (MTLComputePipelineDescriptor.linkedFunctions .functions and
+ * .privateFunctions). Each entry is one MTLFunction: `name` is what the shader calls it
+ * (NAME.MTL_VISIBLE_FN_REF, or a helper's plain name from another linked module, which is
+ * how a stitched function reaches the library functions its graph names), `function` the
+ * function inside its module (NULL = `name`), `bitcode`/`size` its module as Metal holds
+ * it. stage_in may be NULL. binaryFunctions and visible/intersection function tables are
+ * not taken: a call through a function pointer has no static target here.
+ */
+#define RWA_MAX_LINKED 64
+struct rwa_linked_function {
+	const char *name;
+	const char *function;
+	const void *bitcode;
+	size_t size;
+};
+struct rwa_compute *rwa_compute_create_linked(struct rwa_device *device,
+					      const void *bitcode, size_t size,
+					      const char *entry,
+					      const struct rwa_stage_in *stage_in,
+					      const struct rwa_linked_function *linked,
+					      unsigned num_linked,
+					      struct rwa_compute_info *info,
+					      char *why, size_t why_size);
+
+/*
  * A texture. The shape comes from Metal's own descriptor, in Metal's own terms, because that
  * is what a driver has in its hand when newTextureWithDescriptor: is called; translating it
  * into Gallium's terms is this library's job, and a format it cannot translate must be

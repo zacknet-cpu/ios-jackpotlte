@@ -3452,10 +3452,40 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
                                       why_size);
 }
 
+static struct rwa_compute *
+compute_create(struct rwa_device *device, const void *bitcode, size_t size,
+               const char *entry, const struct rwa_stage_in *stage_in,
+               const struct rwa_linked_function *linked, unsigned num_linked,
+               struct rwa_compute_info *info, char *why, size_t why_size);
+
 struct rwa_compute *
 rwa_compute_create_stage_in(struct rwa_device *device, const void *bitcode, size_t size,
                             const char *entry, const struct rwa_stage_in *stage_in,
                             struct rwa_compute_info *info, char *why, size_t why_size)
+{
+   return compute_create(device, bitcode, size, entry, stage_in, NULL, 0, info, why, why_size);
+}
+
+struct rwa_compute *
+rwa_compute_create_linked(struct rwa_device *device, const void *bitcode, size_t size,
+                          const char *entry, const struct rwa_stage_in *stage_in,
+                          const struct rwa_linked_function *linked, unsigned num_linked,
+                          struct rwa_compute_info *info, char *why, size_t why_size)
+{
+   if (num_linked > RWA_MAX_LINKED) {
+      say(why, why_size, "%u linked functions; this driver takes at most %u", num_linked,
+          RWA_MAX_LINKED);
+      return NULL;
+   }
+   return compute_create(device, bitcode, size, entry, stage_in, linked, num_linked, info,
+                         why, why_size);
+}
+
+static struct rwa_compute *
+compute_create(struct rwa_device *device, const void *bitcode, size_t size,
+               const char *entry, const struct rwa_stage_in *stage_in,
+               const struct rwa_linked_function *linked, unsigned num_linked,
+               struct rwa_compute_info *info, char *why, size_t why_size)
 {
    RWA_GUARD();
    if (!bitcode || size < 4) {
@@ -3505,10 +3535,42 @@ rwa_compute_create_stage_in(struct rwa_device *device, const void *bitcode, size
       si->index_type = stage_in->index_type;
       si->index_buffer_index = stage_in->index_buffer_index;
    }
+   /* 12-01: MTLLinkedFunctions. Each linked function's module joins the compile (the
+    * frontend translates a call of NAME.MTL_VISIBLE_FN_REF -- or of NAME itself from
+    * another linked module, as a stitched function calls its helpers -- as a call into
+    * it), and its function constants join the pipeline's: Metal's constants belong to
+    * the pipeline, so one index means one value across every linked module. */
+   struct air_linked_function *lf = NULL;
+   if (num_linked) {
+      lf = rzalloc_array(compute->mem_ctx, struct air_linked_function, num_linked);
+      for (unsigned l = 0; l < num_linked; l++) {
+         lf[l] = (struct air_linked_function){
+            .name = ralloc_strdup(compute->mem_ctx, linked[l].name),
+            .function = linked[l].function ? ralloc_strdup(compute->mem_ctx, linked[l].function)
+                                           : NULL,
+            .bitcode = linked[l].bitcode, .size = linked[l].size,
+         };
+         struct air_constant_value *lc;
+         unsigned nl = air_module_function_constants(compute->mem_ctx, linked[l].bitcode,
+                                                      linked[l].size, &lc);
+         for (unsigned j = 0; j < nl; j++) {
+            bool have = false;
+            for (unsigned k = 0; k < num_constants; k++)
+               have |= constants[k].index == lc[j].index;
+            if (have)
+               continue;
+            constants = reralloc(compute->mem_ctx, constants, struct air_constant_value,
+                                 num_constants + 1);
+            constants[num_constants++] = lc[j];
+         }
+      }
+   }
    const struct air_to_nir_options options = {
       .constants = constants,
       .num_constants = num_constants,
       .stage_in = si,
+      .linked = lf,
+      .num_linked = num_linked,
    };
    const char *error;
    compute->nir = air_to_nir(compute->mem_ctx, bitcode, size, entry, &options,
