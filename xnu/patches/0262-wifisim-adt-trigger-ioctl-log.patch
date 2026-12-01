@@ -1,0 +1,142 @@
+0262 (P23, try 45 follow-up): (1) the simulated station turns on from the device tree too:
+/arm-io/wlan with compatible "wlan,a8sim" (mkadt A8_WLAN=1) = a8wifisim=1, so the test slot keeps
+the normal boot line (0260/0261 dropped a5fb_noconsole to fit a8wifisim=1 into the 608-byte line and
+the console drew over iOS). (2) Try 45: the IO80211InterfaceRole service registered, still no
+Apple80211 request at en0: log every group-'i' 200/201 ioctl in ifioctl before the interface
+lookup (name, size, caller) and every IOServiceOpen of A8WLANSimInterface (type, caller), to see
+whether wifid matched, bound, or stopped before the sanity ioctl (DRIVER_VERSION, 43).
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 524f22d..e3fe1ae 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -36,6 +36,7 @@
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ #include <net/if.h>
+ #include <net/if_types.h>
+ #include <net/ethernet.h>
+@@ -251,6 +252,31 @@ a5wifi_if_create(void)
+ 
+ /* ---- public entry point --------------------------------------------------- */
+ 
++/* 0262: the simulated station is on with "a8wifisim" 1 OR when the device tree
++ * has /arm-io/wlan with compatible "wlan,a8sim" (mkadt A8_WLAN=1), so a test
++ * slot needs no extra boot argument (the boot line is at its 608-byte limit;
++ * 0260/0261 dropped a5fb_noconsole for it and the console drew over iOS). */
++int a5xelte_wifi_sim(void);
++int
++a5xelte_wifi_sim(void)
++{
++	int sim = 0;
++	DTEntry e;
++	void const *prop = NULL;
++	unsigned int size = 0;
++
++	(void)PE_parse_boot_argn("a8wifisim", &sim, sizeof(sim));
++	if (sim) {
++		return 1;
++	}
++	if (SecureDTLookupEntry(NULL, "/arm-io/wlan", &e) == kSuccess &&
++	    SecureDTGetProperty(e, "compatible", &prop, &size) == kSuccess &&
++	    prop != NULL && size >= 10 && strncmp((const char *)prop, "wlan,a8sim", 10) == 0) {
++		return 1;
++	}
++	return 0;
++}
++
+ void
+ a5xelte_wifi_probe(void)
+ {
+@@ -261,9 +287,8 @@ a5xelte_wifi_probe(void)
+ 	 * WLBT/SCSC power or firmware: nothing of the radio is touched), for
+ 	 * learning which Apple80211 requests wifid sends (ADT /arm-io/wlan from
+ 	 * mkadt A8_WLAN=1 lets launchd start wifid). */
+-	int sim = 0;
++	int sim = a5xelte_wifi_sim();
+ 	(void)PE_parse_boot_argn("a8wifi", &enabled, sizeof(enabled));
+-	(void)PE_parse_boot_argn("a8wifisim", &sim, sizeof(sim));
+ 	if (sim) {
+ 		printf("A5XELTE WIFI: a8wifisim=1: en0 only, radio untouched\n");
+ 		enabled = 1;
+@@ -285,4 +310,11 @@ a5xelte_wifi_probe(void)
+ {
+ }
+ 
++int a5xelte_wifi_sim(void);
++int
++a5xelte_wifi_sim(void)
++{
++	return 0;
++}
++
+ #endif  /* ARM64_BOARD_CONFIG_A5XELTE && JACKPOTLTE */
+diff --git a/bsd/net/if.c b/bsd/net/if.c
+index b53c9d8..6c7a8f4 100644
+--- a/bsd/net/if.c
++++ b/bsd/net/if.c
+@@ -3190,6 +3190,19 @@ ifioctl(struct socket *so, u_long cmd, caddr_t data, struct proc *p)
+ 
+ 	bzero(ifname, sizeof(ifname));
+ 
++#if defined(JACKPOTLTE)
++	/* 0262 (P23): every Apple80211 ioctl (group 'i', 200/201, any size), before lookup */
++	if (IOCGROUP(cmd) == 'i' && ((cmd & 0xff) == 200 || (cmd & 0xff) == 201)) {
++		static unsigned said;
++		if (said++ < 60) {
++			char n[IFNAMSIZ + 1];
++			bzero(n, sizeof(n));
++			bcopy(((struct ifreq *)(void *)data)->ifr_name, n, IFNAMSIZ);
++			printf("A5XELTE WIFI: ioctl 0x%lx (len %lu) on '%s' from %s\n", cmd,
++			    (unsigned long)IOCPARM_LEN(cmd), n, proc_best_name(p));
++		}
++	}
++#endif
+ 	/*
+ 	 * ioctls which don't require ifp, or ifreq ioctls
+ 	 */
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 6812e9e..36e4129 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4372,6 +4372,16 @@ is_io_service_open_extended(
+ 
+ 	CHECK( IOService, _service, service );
+ 
++#if defined(JACKPOTLTE)
++	/* 0262 (P23): who opens the Wi-Fi interface service, and with which type */
++	if (service->getName() && !strcmp(service->getName(), "A8WLANSimInterface")) {
++		static unsigned said;
++		if (said++ < 40) {
++			printf("A5XELTE WIFI: IOServiceOpen A8WLANSimInterface type %u by %s\n",
++			    connect_type, proc_best_name(current_proc()));
++		}
++	}
++#endif
+ 	if (!owningTask) {
+ 		return kIOReturnBadArgument;
+ 	}
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index bc35f3f..c398f97 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -80,6 +80,7 @@ extern void a5xelte_bt_probe(void);
+ extern void a5xelte_wlan_probe(void);  /* bsd/dev/a5xelte_wlan.c, 0220 */
+ extern void a5xelte_sensors_probe(void);
+ extern void a5xelte_wifi_probe(void);
++extern int a5xelte_wifi_sim(void);
+ extern void a5xelte_flashlight_probe(void);
+ #if defined(JACKPOTLTE)
+ extern void jackpotlte_pmic_probe(void);
+@@ -821,8 +822,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	 * SIOCSA80211 on en0, answered by a5xelte_wifi.c). A plain IOService carrying those
+ 	 * properties, only when the en0 glue is up (a8wifisim or a8wifi). */
+ 	{
+-		int sim = 0, wifi = 0;
+-		PE_parse_boot_argn("a8wifisim", &sim, sizeof(sim));
++		int sim = a5xelte_wifi_sim(), wifi = 0;
+ 		PE_parse_boot_argn("a8wifi", &wifi, sizeof(wifi));
+ 		if (sim || wifi) {
+ 			OSDictionary *props = OSDictionary::withCapacity(6);
