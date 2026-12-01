@@ -1,0 +1,48 @@
+0265: (1) /dev/redwood-audio (0242) on by default; a8audio=0 turns it off. The boot line has no room for
+a8audio=1, and RedwoodAudio.driver + VirtualAudio.plugin can stay enabled in HAL only if every kernel
+has the node (11-28: without it VirtualAudio crashed mediaserverd). Memory sink only, no hardware.
+(2) Wi-Fi sim: CURRENT_NETWORK (103) answers ENXIO = not associated (try 50: wifid polled it 41x).
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 70550b8..46f830e 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -191,6 +191,8 @@ a5wifi_fill(struct apple80211req *req, uint8_t *d, uint32_t max, uint32_t *n)
+ 	case 44:        /* HARDWARE_VERSION */
+ 		*n = a5wifi_vstr(d, max, "simulated station");
+ 		return 0;
++	case 103:       /* CURRENT_NETWORK: not associated (0265; try 50 polled it 41x) */
++		return ENXIO;
+ 	case 51:        /* COUNTRY_CODE { version, cc[3] } */
+ 		a5wifi_put32(d, 1); d[4] = 'C'; d[5] = 'A'; d[6] = ' '; *n = 7;
+ 		return 0;
+diff --git a/bsd/dev/a8_audio.c b/bsd/dev/a8_audio.c
+index 489933f..19205e0 100644
+--- a/bsd/dev/a8_audio.c
++++ b/bsd/dev/a8_audio.c
+@@ -176,11 +176,14 @@ static const struct cdevsw a8aud_cdevsw = {
+ void
+ a8_audio_init(void)
+ {
+-	int on = 0;
++	/* 0265: on by default (a8audio=0 turns it off): the boot line is at its 608-byte limit,
++	 * and RedwoodAudio.driver can stay enabled in HAL only if every kernel has the node
++	 * (without it VirtualAudio crashed mediaserverd, 11-28). No hardware is touched. */
++	int on = 1;
+ 
+ 	(void)PE_parse_boot_argn("a8audio", &on, sizeof(on));
+ 	if (!on) {
+-		printf("A8 AUDIO: off (a8audio=1 makes /dev/redwood-audio with a recording sink)\n");
++		printf("A8 AUDIO: off (a8audio=0)\n");
+ 		return;
+ 	}
+ 	a8aud.major = cdevsw_add(-1, &a8aud_cdevsw);
+@@ -331,7 +334,7 @@ a8_audio_command(const char *args)
+ 		return;
+ 	}
+ 	if (!a8aud.ready) {
+-		printf("A8 AUDIO: off (boot-arg a8audio=1)\n");
++		printf("A8 AUDIO: off (boot-arg a8audio=0)\n");
+ 		return;
+ 	}
+ 	if (strncmp(args, "clear", 5) == 0) {
