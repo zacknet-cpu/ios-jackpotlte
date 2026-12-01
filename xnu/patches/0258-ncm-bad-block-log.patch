@@ -1,0 +1,64 @@
+0258 (P23, try 41: 136 of 171 NCM OUT blocks from Windows counted bad, which drops the PC's TCP
+ACKs and holds phone -> PC at 0.6 MB/s): the first 12 refused blocks are logged with the reason
+(header / ndp / datagram past the block / datagram length), the two numbers it checked and the
+first 24 bytes. Diagnostic only.
+
+--- a/bsd/dev/a5xelte_usb.c
++++ b/bsd/dev/a5xelte_usb.c
+@@ -1040,13 +1040,28 @@ a8n_rx_arm(void)
+ 	a8g_start_trb(A8N_EP_RX, A8N_TRB_RX, A8N_RX, A8N_NTB_MAX, A8_TRBCTL_NORMAL);
+ }
+ 
++/* 0258: say why the first blocks were refused (try 41: 136 of 171 OUT blocks "bad") */
++static uint32_t a8n_bad_said;
++
++static void
++a8n_bad(const char *why, const uint8_t *b, uint32_t len, uint32_t a, uint32_t c)
++{
++	a8n.rx_bad++;
++	if (a8n_bad_said++ < 12) {
++		printf("A5XELTE USB: NCM bad block (%s %u %u), %u bytes: %02x%02x%02x%02x %02x%02x %02x%02x "
++		    "%02x%02x %02x%02x | %02x%02x%02x%02x %02x%02x %02x%02x %02x%02x %02x%02x\n", why, a, c, len,
++		    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
++		    b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]);
++	}
++}
++
+ static void
+ a8n_input(const uint8_t *dg, uint32_t len)
+ {
+ 	mbuf_t m = NULL;
+ 
+ 	if (a8n.ifp == NULL || len < ETHER_HDR_LEN || len > ETHER_MAX_LEN) {
+-		a8n.rx_bad++;
++		a8n_bad("datagram length", dg, len, len, 0);
+ 		return;
+ 	}
+ 	/* One mbuf with a 2 KiB cluster holds any frame (see sweet_usb.c). */
+@@ -1088,7 +1103,7 @@ a8n_rx_done(void)
+ 	a8n.rx_ntbs++;
+ 	/* NTH16: "NCMH", header length 12, sequence, block length, first NDP */
+ 	if (len < 12 || memcmp(b, "NCMH", 4) != 0 || a8n_le16(b + 4) != 12) {
+-		a8n.rx_bad++;
++		a8n_bad("header", b, len, len, a8n_le16(b + 4));
+ 		goto rearm;
+ 	}
+ 	if (a8n_le16(b + 8) < len) {
+@@ -1099,7 +1114,7 @@ a8n_rx_done(void)
+ 		uint32_t ndp_len = a8n_le16(b + ndp + 4);
+ 
+ 		if (memcmp(b + ndp, "NCM0", 4) != 0 || ndp_len < 16 || ndp + ndp_len > len) {
+-			a8n.rx_bad++;
++			a8n_bad("ndp", b, len, ndp, ndp_len);
+ 			break;
+ 		}
+ 		for (uint32_t e = ndp + 8; e + 4 <= ndp + ndp_len; e += 4) {
+@@ -1109,7 +1124,7 @@ a8n_rx_done(void)
+ 				break;
+ 			}
+ 			if (off + dl > len) {
+-				a8n.rx_bad++;
++				a8n_bad("datagram past the block", b, len, off, dl);
+ 				break;
+ 			}
+ 			a8n_input(b + off, dl);
