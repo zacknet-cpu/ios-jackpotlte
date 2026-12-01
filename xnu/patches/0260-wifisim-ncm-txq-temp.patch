@@ -1,0 +1,75 @@
+0260 (overnight 12-01): (1) Wi-Fi to iOS, step 1: "a8wifisim" 1 attaches the en0 Apple80211 glue
+(a5xelte_wifi.c) WITHOUT "a8wifi", so no WLBT/SCSC power or firmware is touched; every request wifid
+sends is logged (up to 2000). With mkadt A8_WLAN=1 (/arm-io/wlan) launchd starts wifid. (2) NCM TX
+queue 256 -> 1024 (1575 frames dropped during the dyld-cache pulls). (3) "A8 TEMP: cpu N C g3d N C"
+after every stat line (read-only TMU probe, a8_tmu_centi).
+
+diff --git a/bsd/dev/a5xelte_usb.c b/bsd/dev/a5xelte_usb.c
+index 2a38fb4..a2acdb8 100644
+--- a/bsd/dev/a5xelte_usb.c
++++ b/bsd/dev/a5xelte_usb.c
+@@ -232,6 +232,7 @@ extern uint32_t c_segment_pages_compressed;
+ extern int vm_num_swap_files;
+ extern int nprocs;
+ extern int sweet_fb_requested_off(void);
++extern int a8_tmu_centi(int which, int *centi);   /* 0260: read-only (a8_acpm.c) */
+ 
+ static void
+ a8_stat_line(void)
+@@ -255,6 +256,14 @@ a8_stat_line(void)
+ 	    (unsigned)(averunnable.ldavg[2] / averunnable.fscale),
+ 	    (unsigned)((averunnable.ldavg[2] % averunnable.fscale) * 100 / averunnable.fscale),
+ 	    nprocs, sweet_fb_requested_off() ? "off (iOS asked)" : "on");
++	/* 0260: temperatures in every stat line (read-only TMU probe, the same as
++	 * SweetThermal's; -1 = no reading) */
++	{
++		int c = -100, g = -100;
++		if (a8_tmu_centi(0, &c) != 0) c = -100;
++		if (a8_tmu_centi(1, &g) != 0) g = -100;
++		printf("A8 TEMP: cpu %d C g3d %d C\n", c / 100, g / 100);
++	}
+ }
+ 
+ /*
+@@ -669,7 +678,7 @@ a5xelte_usb_probe(void)
+ #define A8N_EP_RX      6u        /* 0x03 bulk OUT */
+ #define A8N_EP_TX      7u        /* 0x83 bulk IN */
+ #define A8N_EP_INT     9u        /* 0x84 interrupt IN */
+-#define A8N_TXQ        256       /* 0257: was 64 (a TCP burst overflowed it) */
++#define A8N_TXQ        1024      /* 0260: was 256 (1575 dropped under the dyld-cache pulls); 0257: was 64 */
+ #define A8N_MS_VENDOR  0x20      /* 0255: MS OS 1.0 vendor request code */
+ 
+ /* Physical endpoints: 2n = OUT, 2n+1 = IN (DWC3 numbering).
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 2deb7bd..565faec 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -179,7 +179,7 @@ a5wifi_if_ioctl(ifnet_t ifp __unused, unsigned long cmd, void *data)
+ 	error = is_set ? a5wifi_set(req) : a5wifi_get(req);
+ 	/* Say each request a bounded number of times: which of them wifid needs
+ 	 * is learned this way (never what a request carries). */
+-	if (said < 400) {
++	if (said < 2000) {
+ 		said++;
+ 		printf("A5XELTE WIFI: %s type %d value %d len %u -> %d%s\n",
+ 		    is_set ? "set" : "get", req->req_type, req->req_val,
+@@ -253,8 +253,18 @@ a5xelte_wifi_probe(void)
+ {
+ 	int enabled = 0;
+ 
+-	/* The whole glue is opt-in: a default boot gets no phantom interface. */
++	/* The whole glue is opt-in: a default boot gets no phantom interface.
++	 * 0260: "a8wifisim" 1 makes the same interface WITHOUT "a8wifi" (so no
++	 * WLBT/SCSC power or firmware: nothing of the radio is touched), for
++	 * learning which Apple80211 requests wifid sends (ADT /arm-io/wlan from
++	 * mkadt A8_WLAN=1 lets launchd start wifid). */
++	int sim = 0;
+ 	(void)PE_parse_boot_argn("a8wifi", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("a8wifisim", &sim, sizeof(sim));
++	if (sim) {
++		printf("A5XELTE WIFI: a8wifisim=1: en0 only, radio untouched\n");
++		enabled = 1;
++	}
+ 	if (!enabled) {
+ 		printf("A5XELTE WIFI: glue off (a8wifi=0)\n");
+ 		return;

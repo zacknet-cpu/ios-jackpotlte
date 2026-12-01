@@ -164,6 +164,17 @@ def build():
     if os.environ.get('A8_AOT', '0') == '1':
         disp0_props.append(('always-on-time', mkadt.u32(1)))
     arm_io.children.append(mkadt.node('disp0', disp0_props))
+    # P23 Wi-Fi to iOS (12-01): launchd starts wifid only when the device tree
+    # has a node named "wlan" (com.apple.wifid.plist _LimitLoadToDeviceTree:
+    # wlan, marconi-wifi). Opt-in A8_WLAN=1, for the a8wifisim=1 kernel (en0
+    # answering Apple80211 from a simulated station; no radio). The MAC is a
+    # locally administered one, not the phone's.
+    if os.environ.get('A8_WLAN', '0') == '1':
+        arm_io.children.append(mkadt.node('wlan', [
+            ('compatible', mkadt.cstr('wlan,a8sim')),
+            ('device_type', mkadt.cstr('wlan')),
+            ('local-mac-address', bytes([0x02, 0x00, 0x5e, 0x8a, 0x08, 0x03])),
+        ]))
     # The framebuffer is confirmed live: after the DECON trigger the loader's
     # banner appears at 0xec000000 (phone screen, 2026-11-08). The A5XELTE
     # serial driver looks for "a5xelte-fbcon" with reg/width/height/stride.
