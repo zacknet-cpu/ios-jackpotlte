@@ -8,6 +8,7 @@
  * Installed as /private/var/mobile/Library/a8air/a8mtl.app/a8mtl: the kernel inserts the fix
  * library only into programs with ".app/" in their path (kern_exec.c, a8fix=1).
  *   a8mtl [METALLIB] [BITDEPTH] | a8mtl render | a8mtl stress [FRAMES] [DRAWS]
+ *   | a8mtl layer | a8mtl linked | a8mtl tg2   (12-01)
  */
 typedef void *id;
 typedef void *SEL;
@@ -150,6 +151,222 @@ render_test(id dev)
 		}
 	P("a8mtl: render %s (%d of 16 pixels differ)\n", bad ? "FAIL" : "PASS", bad);
 	return bad ? 1 : 0;
+}
+
+
+/* ---- 12-01 (batch 4, item 1d): the paths a real app takes past a plain render pass ---- */
+typedef struct { double w, h; } a8_cgsize;
+#define A8_FN(ret, ...) ((ret (*)(__VA_ARGS__))objc_msgSend)
+
+static id
+nsstr(const char *c)
+{
+	return A8_FN(id, id, SEL, const char *)(objc_getClass("NSString"), S("stringWithUTF8String:"), c);
+}
+
+/* a8mtl layer: CAMetalLayer -> nextDrawable -> render pass into drawable.texture -> presentDrawable
+ * -> read the drawable's texels back (framebufferOnly NO). Same gradient as render, BGRA8 8x8. */
+static const char *layer_src =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct V { float4 pos [[position]]; };\n"
+    "vertex V vs(uint vid [[vertex_id]]) {\n"
+    "  float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
+    "  V o; o.pos = float4(p[vid], 0.0, 1.0); return o; }\n"
+    "fragment float4 fs(V in [[stage_in]]) {\n"
+    "  return float4(in.pos.x / 8.0, in.pos.y / 8.0, 0.25, 1.0); }\n";
+
+static int
+layer_test(id dev)
+{
+	if (!dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", 2)) {
+		P("a8mtl: layer: QuartzCore did not load\n");
+		return 2;
+	}
+	id cls = objc_getClass("CAMetalLayer");
+	if (!cls) {
+		P("a8mtl: layer: no CAMetalLayer class\n");
+		return 2;
+	}
+	id layer = A8_FN(id, id, SEL)(A8_FN(id, id, SEL)(cls, S("alloc")), S("init"));
+	A8_FN(void, id, SEL, id)(layer, S("setDevice:"), dev);
+	A8_FN(void, id, SEL, NSUInteger)(layer, S("setPixelFormat:"), 80);   /* BGRA8Unorm */
+	A8_FN(void, id, SEL, signed char)(layer, S("setFramebufferOnly:"), 0);
+	a8_cgsize sz = { 8, 8 };
+	A8_FN(void, id, SEL, a8_cgsize)(layer, S("setDrawableSize:"), sz);
+	P("a8mtl: layer: CAMetalLayer %p, device set, 8x8 BGRA8\n", layer);
+	id drawable = A8_FN(id, id, SEL)(layer, S("nextDrawable"));
+	id tex = drawable ? A8_FN(id, id, SEL)(drawable, S("texture")) : 0;
+	P("a8mtl: layer: nextDrawable %p texture %p (%s)\n", drawable, tex, tex ? desc(A8_FN(id, id, SEL)(tex, S("class"))) : "-");
+	if (!tex)
+		return 3;
+	id err = 0;
+	id lib = A8_FN(id, id, SEL, id, id, id *)(dev, S("newLibraryWithSource:options:error:"), nsstr(layer_src), 0, &err);
+	if (!lib) {
+		P("a8mtl: layer: newLibraryWithSource failed: %s\n", desc(err));
+		return 4;
+	}
+	id pd = A8_FN(id, id, SEL)(A8_FN(id, id, SEL)(objc_getClass("MTLRenderPipelineDescriptor"), S("alloc")), S("init"));
+	A8_FN(void, id, SEL, id)(pd, S("setVertexFunction:"), A8_FN(id, id, SEL, id)(lib, S("newFunctionWithName:"), nsstr("vs")));
+	A8_FN(void, id, SEL, id)(pd, S("setFragmentFunction:"), A8_FN(id, id, SEL, id)(lib, S("newFunctionWithName:"), nsstr("fs")));
+	id ca0 = A8_FN(id, id, SEL, NSUInteger)(A8_FN(id, id, SEL)(pd, S("colorAttachments")), S("objectAtIndexedSubscript:"), 0);
+	A8_FN(void, id, SEL, NSUInteger)(ca0, S("setPixelFormat:"), 80);
+	err = 0;
+	id ps = A8_FN(id, id, SEL, id, id *)(dev, S("newRenderPipelineStateWithDescriptor:error:"), pd, &err);
+	if (!ps) {
+		P("a8mtl: layer: pipeline failed: %s\n", desc(err));
+		return 5;
+	}
+	id rpd = A8_FN(id, id, SEL)(objc_getClass("MTLRenderPassDescriptor"), S("renderPassDescriptor"));
+	id rca = A8_FN(id, id, SEL, NSUInteger)(A8_FN(id, id, SEL)(rpd, S("colorAttachments")), S("objectAtIndexedSubscript:"), 0);
+	A8_FN(void, id, SEL, id)(rca, S("setTexture:"), tex);
+	A8_FN(void, id, SEL, NSUInteger)(rca, S("setLoadAction:"), 2);
+	A8_FN(void, id, SEL, NSUInteger)(rca, S("setStoreAction:"), 1);
+	MTLClearColor cc = { 1, 0, 1, 1 };
+	A8_FN(void, id, SEL, MTLClearColor)(rca, S("setClearColor:"), cc);
+	id q = A8_FN(id, id, SEL)(dev, S("newCommandQueue"));
+	id cb = A8_FN(id, id, SEL)(q, S("commandBuffer"));
+	id enc = A8_FN(id, id, SEL, id)(cb, S("renderCommandEncoderWithDescriptor:"), rpd);
+	if (!enc) {
+		P("a8mtl: layer: no render encoder\n");
+		return 6;
+	}
+	A8_FN(void, id, SEL, id)(enc, S("setRenderPipelineState:"), ps);
+	A8_FN(void, id, SEL, NSUInteger, NSUInteger, NSUInteger)(enc, S("drawPrimitives:vertexStart:vertexCount:"), 3, 0, 3);
+	A8_FN(void, id, SEL)(enc, S("endEncoding"));
+	A8_FN(void, id, SEL, id)(cb, S("presentDrawable:"), drawable);
+	A8_FN(void, id, SEL)(cb, S("commit"));
+	A8_FN(void, id, SEL)(cb, S("waitUntilCompleted"));
+	id cberr = A8_FN(id, id, SEL)(cb, S("error"));
+	P("a8mtl: layer: command buffer status %ld%s%s\n", (long)A8_FN(NSInteger, id, SEL)(cb, S("status")),
+	    cberr ? ", error " : "", cberr ? desc(cberr) : "");
+	unsigned char px[8 * 8 * 4];
+	for (int i = 0; i < (int)sizeof(px); i++)
+		px[i] = 0xee;
+	MTLRegion r = { { 0, 0, 0 }, { 8, 8, 1 } };
+	A8_FN(void, id, SEL, void *, NSUInteger, MTLRegion, NSUInteger)(tex, S("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), px, 32, r, 0);
+	int bad = 0;
+	for (int y = 0; y < 8; y++)
+		for (int x = 0; x < 8; x++) {
+			unsigned char *p = px + (y * 8 + x) * 4;   /* B G R A */
+			int wr = (int)((x + 0.5) / 8.0 * 255.0 + 0.5), wg = (int)((y + 0.5) / 8.0 * 255.0 + 0.5);
+			int ok = abs_i(p[2] - wr) <= 1 && abs_i(p[1] - wg) <= 1 && abs_i(p[0] - 64) <= 1 && p[3] >= 254;
+			bad += !ok;
+			if (!ok || (x == y))
+				P("a8mtl:   (%d,%d) R%3u G%3u B%3u A%3u (want %3d %3d 64 255)%s\n", x, y, p[2], p[1], p[0], p[3],
+				    wr, wg, ok ? "" : "  <-- differs");
+		}
+	P("a8mtl: layer %s (%d of 64 pixels differ)\n", bad ? "FAIL" : "PASS", bad);
+	return bad ? 1 : 0;
+}
+
+/* a8mtl linked: MTLLinkedFunctions. A [[visible]] function from one library is linked into a
+ * kernel from another at pipeline creation; the kernel calls it (out[i] = leaf(i) = i * 3 + 7). */
+static const char *leaf_src =
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    "[[visible]] uint leaf(uint x) { return x * 3u + 7u; }\n";
+static const char *caller_src =
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    "[[visible]] uint leaf(uint x);\n"
+    "kernel void k(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { out[i] = leaf(i); }\n";
+
+/* a8mtl tg2: two threadgroup buffers (index 0 and 1, -setThreadgroupMemoryLength:atIndex:):
+ * thread t writes t into a[t] and 100 + t into b[t], barrier, out[t] = a[15 - t] * 1000 + b[t]. */
+static const char *tg2_src =
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    "kernel void k(device uint *out [[buffer(0)]], threadgroup uint *a [[threadgroup(0)]],\n"
+    "              threadgroup uint *b [[threadgroup(1)]], uint t [[thread_position_in_threadgroup]]) {\n"
+    "  a[t] = t; b[t] = 100u + t; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "  out[t] = a[15u - t] * 1000u + b[t]; }\n";
+
+static int
+compute_check(id dev, id ps, int tg2, unsigned n, unsigned (*want)(unsigned), const char *what)
+{
+	id buf = A8_FN(id, id, SEL, NSUInteger, NSUInteger)(dev, S("newBufferWithLength:options:"), n * 4, 0);
+	unsigned *o = A8_FN(void *, id, SEL)(buf, S("contents"));
+	for (unsigned i = 0; i < n; i++)
+		o[i] = 0xeeeeeeee;
+	id q = A8_FN(id, id, SEL)(dev, S("newCommandQueue"));
+	id cb = A8_FN(id, id, SEL)(q, S("commandBuffer"));
+	id enc = A8_FN(id, id, SEL)(cb, S("computeCommandEncoder"));
+	A8_FN(void, id, SEL, id)(enc, S("setComputePipelineState:"), ps);
+	A8_FN(void, id, SEL, id, NSUInteger, NSUInteger)(enc, S("setBuffer:offset:atIndex:"), buf, 0, 0);
+	if (tg2) {
+		A8_FN(void, id, SEL, NSUInteger, NSUInteger)(enc, S("setThreadgroupMemoryLength:atIndex:"), 64, 0);
+		A8_FN(void, id, SEL, NSUInteger, NSUInteger)(enc, S("setThreadgroupMemoryLength:atIndex:"), 64, 1);
+	}
+	MTLSize g = { 1, 1, 1 }, t = { n, 1, 1 };
+	A8_FN(void, id, SEL, MTLSize, MTLSize)(enc, S("dispatchThreadgroups:threadsPerThreadgroup:"), g, t);
+	A8_FN(void, id, SEL)(enc, S("endEncoding"));
+	A8_FN(void, id, SEL)(cb, S("commit"));
+	A8_FN(void, id, SEL)(cb, S("waitUntilCompleted"));
+	id cberr = A8_FN(id, id, SEL)(cb, S("error"));
+	int bad = 0;
+	for (unsigned i = 0; i < n; i++)
+		bad += o[i] != want(i);
+	P("a8mtl: %s: status %ld%s%s; out[0..3] %u %u %u %u (want %u %u %u %u)\n", what,
+	    (long)A8_FN(NSInteger, id, SEL)(cb, S("status")), cberr ? ", error " : "", cberr ? desc(cberr) : "",
+	    o[0], o[1], o[2], o[3], want(0), want(1), want(2), want(3));
+	P("a8mtl: %s %s (%d of %u words differ)\n", what, bad ? "FAIL" : "PASS", bad, n);
+	return bad ? 1 : 0;
+}
+
+static unsigned want_leaf(unsigned i) { return i * 3u + 7u; }
+static unsigned want_tg2(unsigned t) { return (15u - t) * 1000u + 100u + t; }
+
+static int
+linked_test(id dev)
+{
+	id err = 0;
+	id leaflib = A8_FN(id, id, SEL, id, id, id *)(dev, S("newLibraryWithSource:options:error:"), nsstr(leaf_src), 0, &err);
+	if (!leaflib) {
+		P("a8mtl: linked: leaf library failed: %s\n", desc(err));
+		return 3;
+	}
+	err = 0;
+	id klib = A8_FN(id, id, SEL, id, id, id *)(dev, S("newLibraryWithSource:options:error:"), nsstr(caller_src), 0, &err);
+	if (!klib) {
+		P("a8mtl: linked: kernel library failed: %s\n", desc(err));
+		return 3;
+	}
+	id leaf = A8_FN(id, id, SEL, id)(leaflib, S("newFunctionWithName:"), nsstr("leaf"));
+	id k = A8_FN(id, id, SEL, id)(klib, S("newFunctionWithName:"), nsstr("k"));
+	P("a8mtl: linked: leaf %p kernel %p\n", leaf, k);
+	if (!leaf || !k)
+		return 4;
+	id lf = A8_FN(id, id, SEL)(objc_getClass("MTLLinkedFunctions"), S("linkedFunctions"));
+	id arr = A8_FN(id, id, SEL, id)(objc_getClass("NSArray"), S("arrayWithObject:"), leaf);
+	A8_FN(void, id, SEL, id)(lf, S("setFunctions:"), arr);
+	id cd = A8_FN(id, id, SEL)(A8_FN(id, id, SEL)(objc_getClass("MTLComputePipelineDescriptor"), S("alloc")), S("init"));
+	A8_FN(void, id, SEL, id)(cd, S("setComputeFunction:"), k);
+	A8_FN(void, id, SEL, id)(cd, S("setLinkedFunctions:"), lf);
+	err = 0;
+	id ps = A8_FN(id, id, SEL, id, NSUInteger, id *, id *)(dev,
+	    S("newComputePipelineStateWithDescriptor:options:reflection:error:"), cd, 0, 0, &err);
+	if (!ps) {
+		P("a8mtl: linked: pipeline failed: %s\n", desc(err));
+		return 5;
+	}
+	return compute_check(dev, ps, 0, 16, want_leaf, "linked");
+}
+
+static int
+tg2_test(id dev)
+{
+	id err = 0;
+	id lib = A8_FN(id, id, SEL, id, id, id *)(dev, S("newLibraryWithSource:options:error:"), nsstr(tg2_src), 0, &err);
+	if (!lib) {
+		P("a8mtl: tg2: library failed: %s\n", desc(err));
+		return 3;
+	}
+	id k = A8_FN(id, id, SEL, id)(lib, S("newFunctionWithName:"), nsstr("k"));
+	err = 0;
+	id ps = A8_FN(id, id, SEL, id, id *)(dev, S("newComputePipelineStateWithFunction:error:"), k, &err);
+	if (!ps) {
+		P("a8mtl: tg2: pipeline failed: %s\n", desc(err));
+		return 5;
+	}
+	return compute_check(dev, ps, 1, 16, want_tg2, "tg2");
 }
 
 /* a8mtl stress [FRAMES] [DRAWS] (11-29, P13 queue item 6): many draws per frame and many
@@ -373,6 +590,12 @@ main(int argc, char **argv)
 		return 2;
 	if (argc > 1 && argv[1][0] == 'r' && argv[1][1] == 'e')        /* a8mtl render */
 		return render_test(dev);
+	if (argc > 1 && argv[1][0] == 'l' && argv[1][1] == 'a')        /* a8mtl layer (12-01) */
+		return layer_test(dev);
+	if (argc > 1 && argv[1][0] == 'l' && argv[1][1] == 'i')        /* a8mtl linked (12-01) */
+		return linked_test(dev);
+	if (argc > 1 && argv[1][0] == 't' && argv[1][1] == 'g')        /* a8mtl tg2 (12-01) */
+		return tg2_test(dev);
 	if (argc > 1 && argv[1][0] == 's' && argv[1][1] == 't')        /* a8mtl stress [F] [D] */
 		return stress_test(dev, argc > 2 ? (unsigned)atoi(argv[2]) : 60u,
 		    argc > 3 ? (unsigned)atoi(argv[3]) : 64u);

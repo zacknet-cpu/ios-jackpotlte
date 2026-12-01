@@ -1554,6 +1554,9 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
  * add up is a property of the dispatch rather than of the kernel (docs/dev/air.md section 5).
  */
 static unsigned block[3] = { GRID, GRID, 1 };
+/* 12-01: --grid X,Y,Z threadgroups (default one): a multi-workgroup dispatch, for kernels
+ * whose threadgroups talk to each other (MPSCore single_pass_scan_*'s decoupled look-back) */
+static unsigned grid_groups[3] = { 1, 1, 1 };
 
 #define MAX_IMG 16
 
@@ -2232,7 +2235,7 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
    struct pipe_grid_info grid = {
       .work_dim = 3,
       .block = { block[0], block[1], block[2] },
-      .grid = { 1, 1, 1 },
+      .grid = { grid_groups[0], grid_groups[1], grid_groups[2] },
    };
    /* A [[threadgroup(n)]] buffer argument is sized at dispatch (Metal's
     * setThreadgroupMemoryLength:atIndex:); the frontend places it after the shader's own
@@ -2277,6 +2280,8 @@ dispatch_kernel(struct pipe_screen *screen, const struct air_shader_info *info,
       }
       break;
    }
+   if (grid_groups[0] * grid_groups[1] * grid_groups[2] > 1)
+      printf("air_run: %ux%ux%u threadgroups (--grid)\n", grid_groups[0], grid_groups[1], grid_groups[2]);
    printf("air_run: dispatching %ux%ux%u threads in one workgroup; %u device buffer%s bound, "
           "%u of them written, filled with %s\n",
           block[0], block[1], block[2], num_ssbo, num_ssbo == 1 ? "" : "s", num_written,
@@ -2506,6 +2511,15 @@ main(int argc, char **argv)
           * NAME.MTL_VISIBLE_FN_REF -- Metal's linkedFunctions / a stitched function */
          if (num_links < ARRAY_SIZE(links))
             links[num_links++] = argv[2];
+         argv += 2;
+         argc -= 2;
+      } else if (!strcmp(argv[1], "--grid") && argc > 2) {
+         unsigned x = 0, y = 0, z = 0;
+         if (sscanf(argv[2], "%u,%u,%u", &x, &y, &z) != 3 || !x || !y || !z) {
+            fprintf(stderr, "air_run: --grid wants X,Y,Z and all three above zero\n");
+            return 2;
+         }
+         grid_groups[0] = x, grid_groups[1] = y, grid_groups[2] = z;
          argv += 2;
          argc -= 2;
       } else if (!strcmp(argv[1], "--block") && argc > 2) {
