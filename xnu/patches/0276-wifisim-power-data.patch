@@ -1,0 +1,34 @@
+0276: Wi-Fi sim: POWER set (19) reads apple80211_power_data from req_data (version, num_radios,
+power_state[4]; len 24); Apple80211SetPower leaves req_val 0, so the Settings switch's "on" was taken as
+off and the switch flipped back (try 36). Logs each POWER set once with its decoded state.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 67ca716..a9c866a 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -493,6 +493,25 @@ a5wifi_set(struct apple80211req *req)
+ 		bool on = req->req_val != 0;
+ 		bool changed;
+ 
++		/* 0276: Apple80211SetPower sends the state in req_data
++		 * (apple80211_power_data: version, num_radios, power_state[4];
++		 * len 24) with req_val 0. Any radio on = on. Before this the
++		 * Settings switch's "on" was read as off (try 36). */
++		if (req->req_data != 0 && req->req_len >= 12) {
++			uint32_t p[6] = { 0 };
++			uint32_t l = req->req_len < sizeof(p) ? req->req_len : (uint32_t)sizeof(p);
++			if (copyin(req->req_data, p, l) == 0) {
++				uint32_t k, nr = p[1] == 0 ? 1 : (p[1] < 4 ? p[1] : 4);
++				on = false;
++				for (k = 0; k < nr && 2 + k < l / 4; k++) {
++					if (p[2 + k] != 0) {
++						on = true;
++					}
++				}
++				printf("A5XELTE WIFI: POWER set by %s: version %u radios %u state %u -> %s\n",
++				    proc_best_name(current_proc()), p[0], p[1], p[2], on ? "on" : "off");
++			}
++		}
+ 		lck_mtx_lock(a5wifi.lock);
+ 		changed = (on != a5wifi.power);
+ 		a5wifi.power = on;
