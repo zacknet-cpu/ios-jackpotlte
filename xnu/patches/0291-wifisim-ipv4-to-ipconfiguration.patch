@@ -1,0 +1,47 @@
+0291: with a8wifidhcp on (default), the Wi-Fi sim no longer plumbs IPv4 / adds 169.254.10.2/32 on join
+(IPConfiguration owns en0 IPv4 now); en0 output log shows ARP sender/target.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 6f9b55d..86cc90f 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -498,6 +498,20 @@ a5wifi_addr_work(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 	if (a5wifi.ifp == NULL) {
+ 		return;
+ 	}
++	/* 0291: with the simulated DHCP server on (a8wifidhcp, default 1) IPConfiguration owns
++	 * en0's IPv4 (network service from 0282); the kernel's own 169.254.10.2/32 (0271) and
++	 * IPv4 plumbing are left out so they cannot get in its way (try 51: DHCP never sent). */
++	{
++		int dhcp_on = 1;
++		(void)PE_parse_boot_argn("a8wifidhcp", &dhcp_on, sizeof(dhcp_on));
++		if (dhcp_on) {
++			if (up) {
++				ifnet_set_flags(a5wifi.ifp, IFF_UP, IFF_UP);
++			}
++			printf("A5XELTE WIFI: en0 IPv4 left to IPConfiguration (DHCP from the simulated AP)\n");
++			return;
++		}
++	}
+ 	if (!a5wifi_plumbed) {
+ 		err = proto_plumb(PF_INET, a5wifi.ifp);
+ 		a5wifi_plumbed = err == 0 || err == EEXIST;
+@@ -841,7 +855,7 @@ a5sim_answer(mbuf_t m)
+ 	/* 0289: say what en0 sends (first 40 frames): ethertype, IP protocol, UDP ports */
+ 	{
+ 		static unsigned seen;
+-		uint8_t h[38];
++		uint8_t h[42];
+ 		size_t hn = n < sizeof(h) ? n : sizeof(h);
+ 		if (seen < 40 && hn >= 14 && mbuf_copydata(m, 0, hn, h) == 0) {
+ 			seen++;
+@@ -851,6 +865,9 @@ a5sim_answer(mbuf_t m)
+ 				printf("A5XELTE WIFI: en0 out %zu bytes IPv4 proto %u%s ports %u->%u (assoc %d)\n", n, h[23],
+ 				    ihl == 20 ? "" : " (options)", (unsigned)(h[34] << 8 | h[35]), (unsigned)(h[36] << 8 | h[37]),
+ 				    a5wifi.assoc);
++			} else if (et == 0x0806 && hn >= 42) {
++				printf("A5XELTE WIFI: en0 out ARP op %u sender %u.%u.%u.%u target %u.%u.%u.%u (assoc %d)\n",
++				    (unsigned)h[21], h[28], h[29], h[30], h[31], h[38], h[39], h[40], h[41], a5wifi.assoc);
+ 			} else {
+ 				printf("A5XELTE WIFI: en0 out %zu bytes ethertype 0x%04x (assoc %d)\n", n, et, a5wifi.assoc);
+ 			}
