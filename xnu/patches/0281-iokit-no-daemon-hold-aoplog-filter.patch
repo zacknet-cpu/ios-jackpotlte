@@ -56,22 +56,31 @@ index 6deb63c..084691a 100644
  					    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
  					continue;
 diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
-index fed2060..77a7986 100644
+index fed2060..8c315b0 100644
 --- a/iokit/Kernel/IOService.cpp
 +++ b/iokit/Kernel/IOService.cpp
-@@ -1200,6 +1200,10 @@ IOService::iokitDaemonLaunched(void)
+@@ -273,6 +273,9 @@ static OSArray *                gIOFinalizeList;
+ 
+ #if !NO_KEXTD
+ static OSArray *                gIOMatchDeferList;
++#if defined(JACKPOTLTE)
++extern "C" bool gA8IOKitNoDaemonHold;   /* IOStartIOKit.cpp, 0281 */
++#endif
+ #endif
+ 
+ static SInt32                   gIOConsoleUsersSeed;
+@@ -1200,6 +1203,9 @@ IOService::iokitDaemonLaunched(void)
  	}
  	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
  	startDeferredMatches();
 +#if defined(JACKPOTLTE)
-+	extern bool gA8IOKitNoDaemonHold;   /* IOStartIOKit.cpp, 0281: no hold was taken */
-+	if (!gA8IOKitNoDaemonHold)
++	if (!gA8IOKitNoDaemonHold)   /* IOStartIOKit.cpp, 0281: no hold was taken */
 +#endif
  	getServiceRoot()->adjustBusy(-1);
  	IOService::publishUserResource(gIOResourceIOKitKey);
  #endif /* !NO_KEXTD */
 diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
-index d74c063..67bfd03 100644
+index d74c063..dd58aa2 100644
 --- a/iokit/Kernel/IOStartIOKit.cpp
 +++ b/iokit/Kernel/IOStartIOKit.cpp
 @@ -46,6 +46,9 @@
@@ -79,7 +88,7 @@ index d74c063..67bfd03 100644
  #include <IOKit/IOInterruptAccountingPrivate.h>
  #include <IOKit/assert.h>
 +#if defined(JACKPOTLTE)
-+extern bool gA8IOKitNoDaemonHold;
++extern "C" bool gA8IOKitNoDaemonHold;   /* 0281, defined below (C linkage) */
 +#endif
  #include <sys/conf.h>
  

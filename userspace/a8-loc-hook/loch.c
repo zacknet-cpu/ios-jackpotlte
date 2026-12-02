@@ -13,9 +13,14 @@
  * itself from the accelerometer (CLOrientationDetector, 10 Hz), as on phones
  * without that coprocessor feature.
  *
- * How: a thread started from the constructor waits (0.5 ms steps, at most 120 s)
- * for locationd's own dispatch_once to finish computing the caps, then clears bit 6
- * of the cached value.  Nothing is called inside locationd; code words at the
+ * How (v2, 12-02 night): try 41 showed that clearing the bit after locationd computed
+ * it (~10 s in) is too late: CLOrientationNotifier had already chosen the AOP path
+ * (CMDeviceOrientationManager stayed "Ambiguous").  So the constructor, before any
+ * locationd code runs, stores the type-103 caps with bit 6 clear into the cache and
+ * marks the dispatch_once done; queryMotionCaps (0x1003b6944) is a pure switch on the
+ * hardware type, so nothing else is skipped.  This hook is only injected on slots with
+ * the D22 product-id (type 103); a thread then waits for locationd's own hardware type
+ * (once 0x101cdf0f0, value 0x101cdf0e8) and logs it, and says so if it is not 103.  Nothing is called inside locationd; code words at the
  * getter and at the once function are checked first, and on any mismatch the hook
  * does nothing.  Log lines "A8 LOCH:" go to locationd's stderr (console "tee locationd").
  */
@@ -43,6 +48,9 @@ extern int pthread_detach(pthread_t);
 #define LOCH_PRED      0x101cdf358UL    /* its dispatch_once predicate (__bss) */
 #define LOCH_CAPS      0x101cdf360UL    /* the cached caps (__bss) */
 #define LOCH_BIT_AOO   (1ULL << 6)
+#define LOCH_HW_PRED   0x101cdf0f0UL    /* hardware-type dispatch_once predicate */
+#define LOCH_HW_TYPE   0x101cdf0e8UL    /* hardware type (u32) */
+#define LOCH_CAPS_103  0x1216014dfa30cfeULL     /* queryMotionCaps for type 103 (try 39/40 log) */
 
 static const unsigned int loch_once_words[4] = { 0xa9bf7bfd, 0x910003fd, 0xb000c948, 0xf9407108 };
 static const unsigned int loch_getter_words[6] = { 0xa9bf7bfd, 0x910003fd, 0xd000c948, 0xf941ad08, 0xb100051f, 0x540000a1 };
@@ -70,25 +78,20 @@ static void *
 loch_wait(void *arg)
 {
 	uintptr_t slide = (uintptr_t)arg;
-	volatile long *pred = (volatile long *)(LOCH_PRED + slide);
-	volatile u64 *caps = (volatile u64 *)(LOCH_CAPS + slide);
-	unsigned int n;
+	volatile long *pred = (volatile long *)(LOCH_HW_PRED + slide);
+	unsigned int n, hw;
 
 	for (n = 0; n < 240000 && *pred != ~0L; n++) {
 		usleep(500);
 	}
 	if (*pred != ~0L) {
-		loch_log("caps never computed in 120 s, nothing changed", 0, 0);
+		loch_log("hardware type not computed in 120 s", 0, 0);
 		return 0;
 	}
 	__atomic_thread_fence(__ATOMIC_ACQUIRE);
-	{
-		u64 before = *caps;
-		*caps = before & ~LOCH_BIT_AOO;
-		__atomic_thread_fence(__ATOMIC_RELEASE);
-		loch_log((before & LOCH_BIT_AOO) ? "motion caps bit 6 (AOP orientation) cleared after polls"
-		    : "motion caps bit 6 already clear after polls", before, (u64)n);
-	}
+	hw = *(volatile unsigned int *)(LOCH_HW_TYPE + slide);
+	loch_log(hw == 103 ? "hardware type 103 as assumed; caps now" : "WARNING hardware type is NOT 103; caps now",
+	    hw, *(volatile u64 *)(LOCH_CAPS + slide));
 	return 0;
 }
 
@@ -112,12 +115,18 @@ loch_init(void)
 			loch_log("locationd code differs from 16.x RE, hook off", slide, 0);
 			return;
 		}
-		if (pthread_create(&t, 0, loch_wait, (void *)slide) != 0) {
-			loch_log("pthread_create failed, hook off", slide, 0);
+		if (*(volatile long *)(LOCH_PRED + slide) != 0) {
+			loch_log("caps once already started, hook off", slide, *(volatile u64 *)(LOCH_PRED + slide));
 			return;
 		}
-		pthread_detach(t);
-		loch_log("armed, slide / caps now", slide, *(volatile u64 *)(LOCH_CAPS + slide));
+		*(volatile u64 *)(LOCH_CAPS + slide) = LOCH_CAPS_103 & ~LOCH_BIT_AOO;
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+		*(volatile long *)(LOCH_PRED + slide) = ~0L;
+		loch_log("caps preset before main (type 103, bit 6 AOP orientation clear)", slide,
+		    LOCH_CAPS_103 & ~LOCH_BIT_AOO);
+		if (pthread_create(&t, 0, loch_wait, (void *)slide) == 0) {
+			pthread_detach(t);
+		}
 		return;
 	}
 	loch_log("not locationd, hook off", c, 0);
