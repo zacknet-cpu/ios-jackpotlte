@@ -1,0 +1,41 @@
+0298 (BT): vendor answers back to status only (0297 padding broke 0xfce9 LE_META_ENA_FEATURES, FWError 168);
+only 0xfd48 sub 1 carries an instance number after the status.
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index 8dc39a5..9b29955 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -1393,22 +1393,25 @@ a5h4_tx_packet(const uint8_t *b0, uint32_t n)
+ 				    a5h4.vendor_on ? "to the chip" : "answered here");
+ 			}
+ 			if (!a5h4.vendor_on) {
+-				/* 0297: bluetoothd's Broadcom parsers assert on short answers
+-				 * (bcm_vsc.c:642 _BCM_CreateMultiAdvInstParser "NumReadBytesAvail >= 1"
+-				 * after 0xfd48 sub 1, try 60), so every answer made here carries 8 zero
+-				 * bytes after the status (parsers read only what they need); 0xfd48 sub 1
+-				 * (create a multi-advertising instance) gets instance numbers 1, 2, ... */
++				/* 0297/0298: answers made here are status only, which bluetoothd's
++				 * Broadcom parsers accept (0xfce9/0xfce2, tries 60/61; 0297's 8 padding
++				 * bytes made 0xfce9 LE_META_ENA_FEATURES fail: FWError 168, try 61), except
++				 * 0xfd48 sub 1 (create a multi-advertising instance): bcm_vsc.c:642
++				 * _BCM_CreateMultiAdvInstParser asserts on fewer than 1 byte (try 60), so
++				 * it gets an instance number 1, 2, ... after the status. */
+ 				static uint8_t a5h4_adv_inst;
+-				uint8_t cc[15] = { 0x04, 0x0e, 0x0c, 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x00 };
+-				uint32_t tries;
++				uint8_t cc[8] = { 0x04, 0x0e, 0x04, 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x00, 0x00 };
++				uint32_t ccn = 7, tries;
+ 
+ 				if (op == 0xfd48 && n > 4 && b[4] == 0x01) {
+ 					if (++a5h4_adv_inst == 0 || a5h4_adv_inst > 15) {
+ 						a5h4_adv_inst = 1;
+ 					}
++					cc[2] = 0x05;
+ 					cc[7] = a5h4_adv_inst;
++					ccn = 8;
+ 				}
+-				for (tries = 0; a5h4_up(cc, sizeof(cc)) == ENOBUFS && tries < 500; tries++) {
++				for (tries = 0; a5h4_up(cc, ccn) == ENOBUFS && tries < 500; tries++) {
+ 					a5bt_sleep_ms(2);
+ 				}
+ 				return;
