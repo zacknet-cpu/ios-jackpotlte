@@ -1,0 +1,100 @@
+0285: test aid, console "ssp tilt X Y Z" (milli-g, iOS axes) / "ssp tilt off": the accelerometer samples
+are replaced by a fixed vector (still paced by the hub), so screen rotation can be tested unattended
+(locationd's software orientation detector, the 0278 orientation service and apps all follow).
+
+diff --git a/bsd/dev/jackpotlte_ssp.c b/bsd/dev/jackpotlte_ssp.c
+index a2fd2a6..e3d8fdd 100644
+--- a/bsd/dev/jackpotlte_ssp.c
++++ b/bsd/dev/jackpotlte_ssp.c
+@@ -907,6 +907,8 @@ ssp_is(const char *s, const char *w)
+ 	return strncmp(s, w, n) == 0 && (s[n] == 0 || s[n] == ' ');
+ }
+ 
++void sweet_accel_tilt(int on, int x_mg, int y_mg, int z_mg);      /* 0285, SweetHID.cpp */
++
+ void
+ a8_ssp_command(const char *args)
+ {
+@@ -959,8 +961,42 @@ a8_ssp_command(const char *args)
+ 		__atomic_store_n(&ssp.req, on ? 1u + CMD_ADD : 1u + CMD_REMOVE, __ATOMIC_RELEASE);
+ 		printf("JACKPOTLTE SSP: %s type %u queued (first %d samples are printed)\n", on ? "on" : "off",
+ 		    type, PRINT_SAMPLES);
++	} else if (ssp_is(args, "tilt")) {
++		/* 0285: test aid -- replace the accelerometer's vector (iOS axes, milli-g) so
++		 * orientation can be checked without turning the phone: "ssp tilt 0 -1000 0"
++		 * portrait, "ssp tilt -1000 0 0" / "1000 0 0" landscape, "ssp tilt off". */
++		const char *p = args + 4;
++		int v[3] = { 0, 0, 0 }, k;
++
++		while (*p == ' ') {
++			p++;
++		}
++		if (strncmp(p, "off", 3) == 0) {
++			sweet_accel_tilt(0, 0, 0, 0);
++			return;
++		}
++		for (k = 0; k < 3; k++) {
++			int neg = 0, val = 0, digits = 0;
++			while (*p == ' ') {
++				p++;
++			}
++			if (*p == '-') {
++				neg = 1;
++				p++;
++			}
++			while (*p >= '0' && *p <= '9' && digits < 6) {
++				val = val * 10 + (*p++ - '0');
++				digits++;
++			}
++			if (digits == 0) {
++				printf("JACKPOTLTE SSP: ssp tilt X Y Z (milli-g, iOS axes) | ssp tilt off\n");
++				return;
++			}
++			v[k] = neg ? -val : val;
++		}
++		sweet_accel_tilt(1, v[0], v[1], v[2]);
+ 	} else {
+-		printf("JACKPOTLTE SSP: ssp | ssp state|mask|rev | ssp on TYPE [MS] | ssp off TYPE | ssp dump | ssp sdcd\n");
++		printf("JACKPOTLTE SSP: ssp | ssp state|mask|rev | ssp on TYPE [MS] | ssp off TYPE | ssp dump | ssp sdcd | ssp tilt X Y Z|off\n");
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 710b015..f0fa800 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1085,6 +1085,22 @@ SweetHIDSensor::setProperties(OSObject *properties)
+ 
+ static void sweet_orientation_accel(const int32_t v[3], uint64_t now);     /* 0278, below */
+ 
++/* 0285: console "ssp tilt X Y Z|off" (jackpotlte_ssp.c): a fixed accelerometer vector replaces
++ * the hub's samples (still paced by them), for orientation tests without turning the phone. */
++static volatile int sweet_tilt_on;
++static int32_t sweet_tilt_v[3];
++
++extern "C" void sweet_accel_tilt(int on, int x_mg, int y_mg, int z_mg);
++extern "C" void
++sweet_accel_tilt(int on, int x_mg, int y_mg, int z_mg)
++{
++	sweet_tilt_v[0] = (int32_t)((int64_t)x_mg * 65536 / 1000);
++	sweet_tilt_v[1] = (int32_t)((int64_t)y_mg * 65536 / 1000);
++	sweet_tilt_v[2] = (int32_t)((int64_t)z_mg * 65536 / 1000);
++	sweet_tilt_on = on;
++	IOLog("SWEET SENSORS: accelerometer tilt %s (%d %d %d milli-g)\n", on ? "ON" : "off", x_mg, y_mg, z_mg);
++}
++
+ /* raw hub sample -> event units: g / rad/s / uT as 16.16, lux + kelvin, near flag */
+ void
+ SweetHIDSensor::sample(void *ctx, uint32_t type, const uint8_t *s, uint32_t size, uint32_t dt)
+@@ -1101,6 +1117,11 @@ SweetHIDSensor::sample(void *ctx, uint32_t type, const uint8_t *s, uint32_t size
+ 		for (int i = 0; i < 3; i++) {
+ 			me->fV[i] = -(int32_t)sweet_s16(s + 2 * i) * 16;        /* 65536 / 4096 */
+ 		}
++		if (sweet_tilt_on) {                                            /* 0285 */
++			me->fV[0] = sweet_tilt_v[0];
++			me->fV[1] = sweet_tilt_v[1];
++			me->fV[2] = sweet_tilt_v[2];
++		}
+ 		break;
+ 	case 4:         /* gyroscope: 0.035 deg/s per count (Samsung HAL GyroSensor, LSM6DSL) -> rad/s */
+ 		if (size < 6) {
