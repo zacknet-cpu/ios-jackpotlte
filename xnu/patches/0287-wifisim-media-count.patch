@@ -1,0 +1,24 @@
+0287: en0 SIOCGIFMEDIA answers ifm_count 1 (was 0): configd KernelEventMonitor ignores link status with no
+media types, so en0 never got Link Active and IPConfiguration never started DHCP.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 247ac31..7a8e336 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -891,7 +891,15 @@ a5wifi_if_ioctl(ifnet_t ifp __unused, unsigned long cmd, void *data)
+ 		m->ifm_mask = 0;
+ 		m->ifm_status = a5wifi.assoc ? 0x3 : 0x1;  /* IFM_AVALID, | IFM_ACTIVE once joined (0269) */
+ 		m->ifm_active = 0x80;
+-		m->ifm_count = 0;
++		/* 0287: configd's KernelEventMonitor (ev_dlil.c S_link_update_status) ignores the
++		 * status when ifm_count is 0 ("no media types"): en0 never got State:/.../Link
++		 * Active, so IPConfiguration never ran DHCP and Settings' Wi-Fi row kept spinning
++		 * (try 47).  Say there is one media type; callers asking only for the count
++		 * (ifm_count 0 in) get 1; a caller with a list buffer keeps its count (no list
++		 * is copied, as before). */
++		if (m->ifm_count == 0) {
++			m->ifm_count = 1;
++		}
+ 		if (media_said++ < 20) {
+ 			printf("A5XELTE WIFI: SIOCGIFMEDIA -> IEEE80211 (%s)\n",
+ 			    proc_best_name(current_proc()));
