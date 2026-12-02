@@ -1,0 +1,30 @@
+0297 (BT): vendor-command answers made by the kernel carry 8 zero bytes after the status, and 0xfd48 sub 1
+(create multi-advertising instance) returns instance numbers: bluetoothd asserted in bcm_vsc.c:642 on the short answer.
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index a7cb573..8dc39a5 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -1393,9 +1393,21 @@ a5h4_tx_packet(const uint8_t *b0, uint32_t n)
+ 				    a5h4.vendor_on ? "to the chip" : "answered here");
+ 			}
+ 			if (!a5h4.vendor_on) {
+-				uint8_t cc[7] = { 0x04, 0x0e, 0x04, 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x00 };
++				/* 0297: bluetoothd's Broadcom parsers assert on short answers
++				 * (bcm_vsc.c:642 _BCM_CreateMultiAdvInstParser "NumReadBytesAvail >= 1"
++				 * after 0xfd48 sub 1, try 60), so every answer made here carries 8 zero
++				 * bytes after the status (parsers read only what they need); 0xfd48 sub 1
++				 * (create a multi-advertising instance) gets instance numbers 1, 2, ... */
++				static uint8_t a5h4_adv_inst;
++				uint8_t cc[15] = { 0x04, 0x0e, 0x0c, 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x00 };
+ 				uint32_t tries;
+ 
++				if (op == 0xfd48 && n > 4 && b[4] == 0x01) {
++					if (++a5h4_adv_inst == 0 || a5h4_adv_inst > 15) {
++						a5h4_adv_inst = 1;
++					}
++					cc[7] = a5h4_adv_inst;
++				}
+ 				for (tries = 0; a5h4_up(cc, sizeof(cc)) == ENOBUFS && tries < 500; tries++) {
+ 					a5bt_sleep_ms(2);
+ 				}
