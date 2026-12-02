@@ -95,6 +95,56 @@ loch_wait(void *arg)
 	return 0;
 }
 
+/*
+ * v3 (12-02 night): the client side too.  CoreMotion (in every process that uses it) has its own
+ * motion caps, getter 0x1919c14e0, once 0x1e1f32fa8, value 0x1e1f32fb0 (iOS 16.7 cache VAs,
+ * same type-103 value).  With bit 6 set there, backboardd's CMDeviceOrientationManager asks the
+ * AOP for orientation and the screen never turns, even though locationd now works it out
+ * (a8orient 12-02: clearing bit 6 in its own process gave LandscapeLeft at once under "ssp tilt").
+ * Loaded into backboardd too (jtexecinject .../var/loch.dylib,locationd,backboardd), the
+ * constructor presets CoreMotion's cache the same way: code words checked, only before the once
+ * ran.  The value is the type-103 one, so this hook belongs only on slots with the D22
+ * product-id (it does not check that itself).
+ */
+#define LOCH_CM_GETTER  0x1919c14e0UL
+#define LOCH_CM_PRED    0x1e1f32fa8UL
+#define LOCH_CM_CAPS    0x1e1f32fb0UL
+static const unsigned int loch_cm_words[6] = { 0xa9bf7bfd, 0x910003fd, 0xb0282b88, 0xf947d508, 0xb100051f, 0x540000a1 };
+
+static void
+loch_coremotion(void)
+{
+	unsigned int i, c = _dyld_image_count();
+	uintptr_t slide = 0;
+	int found = 0;
+
+	for (i = 0; i < c; i++) {
+		const char *nm = _dyld_get_image_name(i);
+		if (nm && strcmp(nm, "/usr/lib/system/libsystem_c.dylib") == 0) {
+			slide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+			found = 1;
+			break;
+		}
+	}
+	if (!found) {
+		loch_log("backboardd: shared cache slide not found, hook off", 0, 0);
+		return;
+	}
+	if (!loch_words(LOCH_CM_GETTER + slide, loch_cm_words, 6)) {
+		loch_log("backboardd: CoreMotion code differs from 16.7 RE, hook off", slide, 0);
+		return;
+	}
+	if (*(volatile long *)(LOCH_CM_PRED + slide) != 0) {
+		loch_log("backboardd: CoreMotion caps once already started, hook off", slide,
+		    *(volatile u64 *)(LOCH_CM_PRED + slide));
+		return;
+	}
+	*(volatile u64 *)(LOCH_CM_CAPS + slide) = LOCH_CAPS_103 & ~LOCH_BIT_AOO;
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	*(volatile long *)(LOCH_CM_PRED + slide) = ~0L;
+	loch_log("backboardd: CoreMotion caps preset (type 103, bit 6 clear)", slide, LOCH_CAPS_103 & ~LOCH_BIT_AOO);
+}
+
 __attribute__((constructor)) static void
 loch_init(void)
 {
@@ -129,5 +179,17 @@ loch_init(void)
 		}
 		return;
 	}
-	loch_log("not locationd, hook off", c, 0);
+	{
+		unsigned int k;
+		/* the main executable is the image whose name ends in /usr/libexec/backboardd */
+		for (k = 0; k < c; k++) {
+			const char *nm = _dyld_get_image_name(k);
+			size_t l = nm ? strlen(nm) : 0;
+			if (l >= 23 && strcmp(nm + l - 23, "/usr/libexec/backboardd") == 0) {
+				loch_coremotion();
+				return;
+			}
+		}
+	}
+	loch_log("not locationd or backboardd, hook off", c, 0);
 }
