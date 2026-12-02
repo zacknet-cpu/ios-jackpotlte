@@ -1,0 +1,32 @@
+0280: jtexecinject alias "gl" = /usr/local/lib/libjackpotlte-gl.dylib (the GL shim's installed path;
+the USB-updated copy is still preferred by a8_gl_resolve_inject). Saves 34 of the 607 boot-arg
+characters: "jtexecinject=gl,backboardd;/var/loch.dylib,locationd".
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 1063e75..249c193 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5707,11 +5707,21 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 			}
+ 		}
+ 		if (matched && liblen != 0) {
+-			const char *use = library;
+-			size_t uselen = liblen;
++			const char *use;
++			size_t uselen;
+ #if defined(JACKPOTLTE)
+ 			char resolved[96];
+ 
++			/* 0280: "gl" stands for the GL shim's installed path (saves 34 of the 607 boot-arg characters) */
++			if (liblen == 2 && strncmp(library, "gl", 2) == 0) {
++				library = "/usr/local/lib/libjackpotlte-gl.dylib";
++				liblen = strlen(library);
++			}
++#endif /* JACKPOTLTE */
++			use = library;
++			uselen = liblen;
++#if defined(JACKPOTLTE)
++
+ 			if (a8_gl_resolve_inject(library, liblen, resolved, sizeof(resolved))) {
+ 				use = resolved;
+ 				uselen = strlen(resolved);
