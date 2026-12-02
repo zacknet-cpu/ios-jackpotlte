@@ -1,0 +1,40 @@
+0289: Wi-Fi sim logs the first 40 frames en0 sends (ethertype, IPv4 protocol, ports): DHCP was never
+seen answered (try 49), is it sent at all?
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 7a8e336..6f9b55d 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -834,10 +834,31 @@ a5sim_answer(mbuf_t m)
+ 		(void)PE_parse_boot_argn("a8wifidhcp", &a5sim_dhcp_on, sizeof(a5sim_dhcp_on));
+ 		a5sim_dhcp_parsed = 1;
+ 	}
+-	if (!a5sim_dhcp_on || !a5wifi.assoc || m == NULL) {
++	if (m == NULL) {
+ 		return;
+ 	}
+ 	n = mbuf_pkthdr_len(m);
++	/* 0289: say what en0 sends (first 40 frames): ethertype, IP protocol, UDP ports */
++	{
++		static unsigned seen;
++		uint8_t h[38];
++		size_t hn = n < sizeof(h) ? n : sizeof(h);
++		if (seen < 40 && hn >= 14 && mbuf_copydata(m, 0, hn, h) == 0) {
++			seen++;
++			unsigned et = (unsigned)(h[12] << 8 | h[13]);
++			if (et == 0x0800 && hn >= 38) {
++				unsigned ihl = (h[14] & 15u) * 4u;
++				printf("A5XELTE WIFI: en0 out %zu bytes IPv4 proto %u%s ports %u->%u (assoc %d)\n", n, h[23],
++				    ihl == 20 ? "" : " (options)", (unsigned)(h[34] << 8 | h[35]), (unsigned)(h[36] << 8 | h[37]),
++				    a5wifi.assoc);
++			} else {
++				printf("A5XELTE WIFI: en0 out %zu bytes ethertype 0x%04x (assoc %d)\n", n, et, a5wifi.assoc);
++			}
++		}
++	}
++	if (!a5sim_dhcp_on || !a5wifi.assoc) {
++		return;
++	}
+ 	if (n < 42) {
+ 		return;
+ 	}
