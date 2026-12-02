@@ -1,0 +1,28 @@
+0301 (BT): a8btvsx=4 (default): every kernel answer to 0xfce2/0xfce9 = status + sub-command echo + 8 zero bytes.
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index bcd35f4..5a77c4d 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -1425,10 +1425,19 @@ a5h4_tx_packet(const uint8_t *b0, uint32_t n)
+ 				 * the answer: 1 = sub-command echoed + 8 zero bytes (default), 2 = 8 zero
+ 				 * bytes, 3 = echo only, 0 = status only as before. */
+ 				if (vsx < 0) {
+-					vsx = 1;
++					vsx = 4;
+ 					(void)PE_parse_boot_argn("a8btvsx", &vsx, sizeof(vsx));
+ 				}
+-				if (op == 0xfce2 && n > 4 && b[4] == 0x15 && vsx != 0) {
++				/* 0301: mode 1 got past 0x15 and stopped at 0xfce2 sub 0x36 (try 64):
++				 * the Olympic/LE_META answers look like status, sub-command echoed,
++				 * data.  a8btvsx=4 (the default now): every 0xfce2 and 0xfce9 answer
++				 * carries the echo + 8 zero bytes (0297's zeros without the echo broke
++				 * 0xfce9, try 61). */
++				if (vsx == 4 && (op == 0xfce2 || op == 0xfce9) && n > 4) {
++					cc[7] = b[4];
++					ccn = 16;
++					cc[2] = (uint8_t)(ccn - 3);
++				} else if (op == 0xfce2 && n > 4 && b[4] == 0x15 && vsx != 0 && vsx != 4) {
+ 					if (vsx == 1) {
+ 						cc[7] = 0x15;
+ 						ccn = 16;
