@@ -176,20 +176,30 @@ def build():
             ('local-mac-address', bytes([0x02, 0x00, 0x5e, 0x8a, 0x08, 0x03])),
         ]))
     # Bluetooth to iOS (12-02): libMobileGestalt answers "bluetooth" /
-    # "bluetooth-le" false ("Could not get bluetooth address": it reads
-    # mac-address-bluetooth0 from /chosen), so Control Center shows the
-    # Bluetooth tile inoperative and Settings has no Bluetooth row, while
-    # bluetoothd itself runs (xnu 0301, try 65) but logs "Unable to match
-    # bluetooth service in device tree". Opt-in A8_BT=1: a locally
-    # administered address (not the chip's) in /chosen and an
-    # /arm-io/bluetooth node.
+    # "bluetooth-le" false, so Control Center shows the Bluetooth tile
+    # inoperative and Settings has no Bluetooth row, while bluetoothd itself
+    # runs (xnu 0301, try 65) but logs "marconi-bt: Unable to match bluetooth
+    # service in device tree". Opt-in A8_BT=1 adds what the real D22AP tree
+    # has (research/ipsw-x/d22ap.adt, 12-02): /arm-io/uart1/bluetooth
+    # (compatible bluetooth,n88, Apple vendor id, product id 0x12a0, H4 at
+    # 3 Mbaud) and /product bluetooth-le = 1 (below); its GPIO functions and
+    # syscfg calibrations are left out. The address is a locally administered
+    # one (iBoot fills the real one from syscfg BMac), not the chip's.
+    bt_mac = bytes([0x02, 0x00, 0x5e, 0x8a, 0x08, 0x04])
     if os.environ.get('A8_BT', '0') == '1':
-        set_prop(chosen, 'mac-address-bluetooth0', bytes([0x02, 0x00, 0x5e, 0x8a, 0x08, 0x04]))
-        arm_io.children.append(mkadt.node('bluetooth', [
-            ('compatible', mkadt.cstr('bluetooth,a8')),
+        set_prop(chosen, 'mac-address-bluetooth0', bt_mac)
+        arm_io.children.append(mkadt.node('uart1', [], [mkadt.node('bluetooth', [
+            ('compatible', mkadt.cstr('bluetooth,n88')),
             ('device_type', mkadt.cstr('bluetooth')),
-            ('local-mac-address', bytes([0x02, 0x00, 0x5e, 0x8a, 0x08, 0x04])),
-        ]))
+            ('vendor-id', mkadt.u32(0x5ac)),
+            ('product-id', mkadt.u32(0x12a0)),
+            ('transport-encoding', mkadt.u32(3)),
+            ('transport-speed', mkadt.u32(3000000)),
+            ('supported-profiles', mkadt.u32(0x2ffb)),
+            ('coex', mkadt.u32(2)),
+            ('voice-record', b''),
+            ('local-mac-address', bt_mac),
+        ])]))
     # The framebuffer is confirmed live: after the DECON trigger the loader's
     # banner appears at 0xec000000 (phone screen, 2026-11-08). The A5XELTE
     # serial driver looks for "a5xelte-fbcon" with reg/width/height/stride.
@@ -259,6 +269,8 @@ def build():
             if len(blob) != 20:
                 raise SystemExit('A8_PRODUCT_ID must be 20 bytes (40 hex digits)')
             props += [('product-id', blob)]
+        if os.environ.get('A8_BT', '0') == '1':
+            props += [('bluetooth-le', mkadt.u32(1))]   # as the real D22AP /product
         root.children.append(mkadt.node('product', props))
     return root
 
