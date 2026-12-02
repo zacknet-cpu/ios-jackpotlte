@@ -1,0 +1,51 @@
+0299 (BT, log only): the last 6 vendor commands are printed when bluetoothd disconnects.
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index 9b29955..c8721ea 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -782,6 +782,13 @@ a5h4_log_event(const uint8_t *e, uint32_t len)
+ 	}
+ }
+ 
++/* 0299: the last vendor commands (opcode + first 4 parameter bytes), printed when bluetoothd
++ * goes, so the one it gave up on is known after the per-boot log limit is used up. */
++#define A5H4_VRING 6
++static uint16_t a5h4_vr_op[A5H4_VRING];
++static uint8_t  a5h4_vr_p[A5H4_VRING][5];
++static uint32_t a5h4_vr_n;
++
+ /* 0296: Default Erroneous Data Reporting answered here (a8btedr=0: left to the chip as before). */
+ static bool
+ a5h4_edr_local(void)
+@@ -1385,6 +1392,14 @@ a5h4_tx_packet(const uint8_t *b0, uint32_t n)
+ 		a5h4.cmds++;
+ 		if ((op >> 10) == 0x3f) {
+ 			a5h4.vendor++;
++			{
++				uint32_t vi = a5h4_vr_n++ % A5H4_VRING, k;
++				a5h4_vr_op[vi] = op;
++				a5h4_vr_p[vi][0] = b[3];
++				for (k = 0; k < 4; k++) {
++					a5h4_vr_p[vi][1 + k] = (n > 4 + k) ? b[4 + k] : 0;
++				}
++			}
+ 			if (a5h4.logged_vendor++ < A5H4_LOG_MAX) {
+ 				printf("A5XELTE BT: > vendor command 0x%04x, %u bytes: %02x %02x %02x %02x %02x %02x %02x %02x (%s)\n",
+ 				    op, b[3], n > 4 ? b[4] : 0, n > 5 ? b[5] : 0, n > 6 ? b[6] : 0,
+@@ -1501,6 +1516,15 @@ a5h4_disconnect(kern_ctl_ref ref __unused, u_int32_t unit, void *unitinfo __unus
+ 	    "dropped %llu, errors %llu\n", A5H4_CTL_NAME, unit, a5h4.cmds, a5h4.vendor,
+ 	    a5h4.events, a5h4.acl_out, a5h4.acl_in, a5h4.credits, a5h4.sco, a5h4.full,
+ 	    a5h4.dropped, a5h4.errors);
++	{
++		uint32_t k, have = a5h4_vr_n < A5H4_VRING ? a5h4_vr_n : A5H4_VRING;
++		for (k = 0; k < have; k++) {
++			uint32_t vi = (a5h4_vr_n - have + k) % A5H4_VRING;
++			printf("A5XELTE BT:   last vendor commands %u/%u: 0x%04x len %u: %02x %02x %02x %02x\n", k + 1, have,
++			    a5h4_vr_op[vi], a5h4_vr_p[vi][0], a5h4_vr_p[vi][1], a5h4_vr_p[vi][2], a5h4_vr_p[vi][3], a5h4_vr_p[vi][4]);
++		}
++		a5h4_vr_n = 0;
++	}
+ 	return 0;
+ }
+ 
