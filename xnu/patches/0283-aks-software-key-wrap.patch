@@ -1,0 +1,175 @@
+0283: AppleKeyStore (SweetKeyStore) answers aks_wrap_key (10) / aks_unwrap_key (11) in software:
+every keychain write failed (securityd sel 10 -> kIOReturnUnsupported -> SecItemAdd -25291
+errSecNotAvailable; bluetoothd restart 130 "LeSecurityManager hit a keychain problem"). Deterministic
+SIV-style wrap from built-in HMAC-SHA256 (no AES in this kernel): K = HMAC("A8 software keybag v1",
+SoC unique id), tag = HMAC(K, tag|class|key)[0..7], out = tag | key ^ HMAC(K, enc|class|tag|n).
+No passcode, no protection against someone with the storage; it makes the keychain usable.
+
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index db10597..e74fde1 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -25,6 +25,10 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <libkern/c++/OSString.h>
+ #include <sys/proc.h>
++extern "C" {           /* 0283: the corecrypto headers have no C++ guards */
++#include <corecrypto/cchmac.h>
++#include <corecrypto/ccsha2.h>
++}
+ 
+ /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
+ enum {
+@@ -184,6 +188,139 @@ sweet_aks_struct_out_size(IOExternalMethodArguments *args)
+ 	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+ }
+ 
++/*
++ * 0283: software key wrapping (aks_wrap_key 10 / aks_unwrap_key 11).  Without them every
++ * keychain write failed: securityd asks the keystore to wrap each item key (sel 10, system bag,
++ * 32-byte key -> 40 bytes) and got kIOReturnUnsupported -> SecItemAdd errSecNotAvailable
++ * (-25291); bluetoothd's LeSecurityManager then restarts with reason 130 ("hit a keychain
++ * problem", try 44 12-02).  The A8 has no Secure Enclave, so this is a software keybag with no
++ * passcode: a deterministic SIV-style construction from what the kernel has built in
++ * (HMAC-SHA256; no AES without the corecrypto kext):
++ *   K   = HMAC-SHA256("A8 software keybag v1", SoC unique id (CHIPID 0x10000004, 48 bits))
++ *   tag = HMAC(K, "tag" | class | key)[0..7]
++ *   out = tag | key XOR HMAC(K, "enc" | class | tag | n)   (n = 32-byte block number)
++ * Unwrap checks the tag (else kIOReturnNotPermitted).  Same size rule as RFC 3394: +8 bytes.
++ * This protects nothing against someone holding the phone's storage (the key is derived from a
++ * readable chip id); it makes the keychain work, which a phone without a passcode needs.
++ */
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++static uint8_t sweet_aks_k[32];
++static bool sweet_aks_k_ready;
++
++static void
++sweet_aks_key_init(void)
++{
++	static const char label[] = "A8 software keybag v1";
++	uint8_t id[8] = { 0 };
++	vm_offset_t c;
++
++	if (sweet_aks_k_ready) {
++		return;
++	}
++	c = ml_io_map(0x10000000ul, 0x1000);
++	if (c != 0) {
++		uint32_t lo = *(volatile uint32_t *)(c + 0x04), hi = *(volatile uint32_t *)(c + 0x08) & 0xffff;
++		memcpy(id, &lo, 4);
++		memcpy(id + 4, &hi, 4);
++	}
++	cchmac(ccsha256_di(), sizeof(label) - 1, label, sizeof(id), id, sweet_aks_k);
++	sweet_aks_k_ready = true;
++	IOLog("SWEET AKS: software key wrap ready (HMAC-SHA256, device key from the SoC id%s)\n",
++	    c ? "" : " -- CHIPID not mapped, id 0");
++}
++
++static void
++sweet_aks_prf(const char *what, uint32_t cls, const uint8_t *a, uint32_t alen, uint32_t n, uint8_t out[32])
++{
++	uint8_t msg[3 + 4 + 72 + 4];
++	uint32_t m = 0;
++
++	memcpy(msg + m, what, 3);
++	m += 3;
++	memcpy(msg + m, &cls, 4);
++	m += 4;
++	if (alen > 72) {
++		alen = 72;
++	}
++	memcpy(msg + m, a, alen);
++	m += alen;
++	memcpy(msg + m, &n, 4);
++	m += 4;
++	cchmac(ccsha256_di(), sizeof(sweet_aks_k), sweet_aks_k, m, msg, out);
++}
++
++/* Input structure of an external method call (inband or descriptor), at most max bytes. */
++static uint32_t
++sweet_aks_struct_in(IOExternalMethodArguments *args, uint8_t *buf, uint32_t max)
++{
++	uint32_t len;
++	if (args->structureInputDescriptor != NULL) {
++		len = (uint32_t)args->structureInputDescriptor->getLength();
++		if (len == 0 || len > max) {
++			return 0;
++		}
++		if (args->structureInputDescriptor->readBytes(0, buf, len) != len) {
++			return 0;
++		}
++		return len;
++	}
++	len = args->structureInputSize;
++	if (args->structureInput == NULL || len == 0 || len > max) {
++		return 0;
++	}
++	memcpy(buf, args->structureInput, len);
++	return len;
++}
++
++static IOReturn
++sweet_aks_wrap(IOExternalMethodArguments *args, bool wrap)
++{
++	uint8_t in[72], out[72], blk[32];
++	uint32_t cls = args->scalarInputCount > 1 ? (uint32_t)args->scalarInput[1] : 0;
++	uint32_t len = sweet_aks_struct_in(args, in, wrap ? 64 : 72);
++	uint32_t klen, i;
++	const uint8_t *key;
++	uint8_t *tag;
++
++	sweet_aks_key_init();
++	if (wrap ? len == 0 : len <= 8) {
++		return kIOReturnBadArgument;
++	}
++	if (wrap) {
++		klen = len;
++		key = in;
++		tag = out;
++		sweet_aks_prf("tag", cls, key, klen, 0, blk);
++		memcpy(tag, blk, 8);
++		for (i = 0; i < klen; i++) {
++			if ((i & 31) == 0) {
++				sweet_aks_prf("enc", cls, tag, 8, i / 32, blk);
++			}
++			out[8 + i] = key[i] ^ blk[i & 31];
++		}
++		len = klen + 8;
++	} else {
++		klen = len - 8;
++		tag = in;
++		for (i = 0; i < klen; i++) {
++			if ((i & 31) == 0) {
++				sweet_aks_prf("enc", cls, tag, 8, i / 32, blk);
++			}
++			out[i] = in[8 + i] ^ blk[i & 31];
++		}
++		sweet_aks_prf("tag", cls, out, klen, 0, blk);
++		if (memcmp(blk, tag, 8) != 0) {
++			return kIOReturnNotPermitted;
++		}
++		len = klen;
++	}
++	if (args->scalarOutputCount >= 1) {
++		args->scalarOutput[0] = cls;
++		args->scalarOutputCount = 1;
++	}
++	return sweet_aks_struct_out(args, out, len);
++}
++
+ IOReturn
+ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -241,6 +378,12 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutputCount = 0;
+ 		ret = sweet_aks_device_state(args);
+ 		break;
++	case kAKSWrapKey:
++		ret = sweet_aks_wrap(args, true);
++		break;
++	case kAKSUnwrapKey:
++		ret = sweet_aks_wrap(args, false);
++		break;
+ 	default:
+ 		ret = kIOReturnUnsupported;
+ 		break;

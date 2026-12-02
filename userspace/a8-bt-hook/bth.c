@@ -41,6 +41,8 @@ extern FILE *__stdoutp;
 extern int fflush(FILE *);
 extern size_t strlen(const char *);
 extern int MGIsDeviceOneOfType(const void *, ...);
+extern void *dlopen(const char *, int);
+extern void *dlsym(void *, const char *);
 
 #define BTH_TYPE12_OFF  0x29b09cUL      /* bluetoothd 16.5: 0x10029b09c, after bl MGIsDeviceOneOfType -> type 12 */
 #define BTH_PROGRAM     "/usr/sbin/bluetoothd"
@@ -238,6 +240,226 @@ bth_ends_with(const char *s, const char *tail)
 	return a >= b && strcmp(s + a - b, tail) == 0;
 }
 
+/*
+ * 12-02 night (diagnosis, same approval 12-01d): bluetoothd still ends with restart reason 130
+ * from a C++ catch at +0x5993b0 in its startup function.  bluetoothd imports no __cxa_throw, so
+ * the exception is most likely an Objective-C one raised inside a framework.  libobjc calls the
+ * exception preprocessor for every objc_exception_throw: log class, name, reason and the call
+ * stack (image + offset, nearest symbol), then hand the exception on unchanged.
+ */
+typedef void *bth_id;
+static bth_id (*bth_prev_pre)(bth_id);
+static void *bth_msgsend, *(*bth_selreg)(const char *);
+static const char *(*bth_clsname)(bth_id);
+
+static const char *
+bth_ostr(bth_id o, const char *sel)
+{
+	bth_id s;
+	const char *c;
+	if (o == NULL || bth_msgsend == NULL) {
+		return "(nil)";
+	}
+	s = ((bth_id (*)(bth_id, void *))bth_msgsend)(o, bth_selreg(sel));
+	if (s == NULL) {
+		return "(nil)";
+	}
+	c = ((const char *(*)(bth_id, void *))bth_msgsend)(s, bth_selreg("UTF8String"));
+	return c ? c : "(nil)";
+}
+
+static const char *
+bth_base_name(const char *p)
+{
+	const char *b = p;
+	for (; p && *p; p++) {
+		if (*p == '/') {
+			b = p + 1;
+		}
+	}
+	return b ? b : "?";
+}
+
+static bth_id
+bth_exc_pre(bth_id exc)
+{
+	static int n;
+	uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
+	int k;
+
+	if (n++ < 6) {
+		fprintf(stderr, "A8 BTH: ObjC exception %d: class %s name %s\n", n, bth_clsname ? bth_clsname(exc) : "?",
+		    bth_ostr(exc, "name"));
+		fprintf(stderr, "A8 BTH:   reason %.200s\n", bth_ostr(exc, "reason"));
+		for (k = 0; k < 16 && fp != NULL; k++) {
+			uintptr_t ra = fp[1], *nx = (uintptr_t *)fp[0];
+			Dl_info di = { 0 };
+			if (dladdr((const void *)ra, &di) != 0 && di.dli_fname != NULL) {
+				fprintf(stderr, "A8 BTH:   #%d %s+0x%lx (%s+0x%lx)\n", k, bth_base_name(di.dli_fname),
+				    (unsigned long)(ra - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?",
+				    (unsigned long)(di.dli_saddr ? ra - (uintptr_t)di.dli_saddr : 0));
+			}
+			if (nx <= fp) {
+				break;
+			}
+			fp = nx;
+		}
+		fflush(stderr);
+	}
+	return bth_prev_pre ? bth_prev_pre(exc) : exc;
+}
+
+static void
+bth_watch_objc_exceptions(void)
+{
+	void *o = dlopen("/usr/lib/libobjc.A.dylib", 1);
+	bth_id (*set)(bth_id (*)(bth_id));
+	if (o == NULL) {
+		bth_log("libobjc not found: no exception log", 0);
+		return;
+	}
+	bth_msgsend = dlsym(o, "objc_msgSend");
+	bth_selreg = (void *(*)(const char *))dlsym(o, "sel_registerName");
+	bth_clsname = (const char *(*)(bth_id))dlsym(o, "object_getClassName");
+	set = (bth_id (*)(bth_id (*)(bth_id)))dlsym(o, "objc_setExceptionPreprocessor");
+	if (set == NULL || bth_selreg == NULL || bth_msgsend == NULL) {
+		bth_log("objc_setExceptionPreprocessor not found: no exception log", 0);
+		return;
+	}
+	bth_prev_pre = set(bth_exc_pre);
+	bth_log("ObjC exception preprocessor set", 1);
+}
+
+/*
+ * 12-02 night (diagnosis, approval 12-01d): the restart-130 path is "LeSecurityManager hit a
+ * keychain problem." (bluetoothd +0x595a30, string 0x10073ccbf).  Log every keychain call
+ * bluetoothd makes: status, caller offset, and only the item's class / service / account /
+ * access group / accessibility (never key data).  And MKBDeviceUnlockedSinceBoot's answer.
+ */
+#define BTH_GOT_SECADD    0x1007f4c28UL
+#define BTH_GOT_SECCOPY   0x1007f4c30UL
+#define BTH_GOT_SECDEL    0x1007f4c38UL
+#define BTH_GOT_SECUPD    0x1007f4c40UL
+#define BTH_GOT_MKBUNLOCK 0x1007f49e8UL
+static int (*bth_r_add)(const void *, const void **), (*bth_r_copy)(const void *, const void **);
+static int (*bth_r_del)(const void *), (*bth_r_upd)(const void *, const void *), (*bth_r_mkb)(void);
+static const void *(*bth_cfget)(const void *, const void *);
+static const void *(*bth_cfstr)(const void *, const char *, unsigned);
+static int (*bth_cfcstr)(const void *, char *, long, unsigned);
+static unsigned long (*bth_cftypeid)(const void *), bth_strtype;
+
+static void
+bth_key(const void *dict, const char *k, char *out, int max)
+{
+	const void *v = NULL;
+	out[0] = 0;
+	if (dict && bth_cfget && bth_cfstr) {
+		v = bth_cfget(dict, bth_cfstr(NULL, k, 0x08000100));
+	}
+	if (v && bth_cftypeid && bth_cftypeid(v) == bth_strtype && bth_cfcstr) {
+		bth_cfcstr(v, out, max, 0x08000100);
+	} else if (v) {
+		out[0] = '*'; out[1] = 0;
+	}
+}
+
+static void
+bth_sec_log(const char *fn, int st, const void *q, uintptr_t ra)
+{
+	static int n;
+	char c[24], sv[64], ac[64], ag[64], pd[16];
+	if (n++ >= 40) {
+		return;
+	}
+	bth_key(q, "class", c, sizeof(c));
+	bth_key(q, "svce", sv, sizeof(sv));
+	bth_key(q, "acct", ac, sizeof(ac));
+	bth_key(q, "agrp", ag, sizeof(ag));
+	bth_key(q, "pdmn", pd, sizeof(pd));
+	fprintf(stderr, "A8 BTH: %s -> %d from +0x%lx: class %s svce %s acct %s agrp %s pdmn %s\n", fn, st,
+	    (unsigned long)(ra - bth_base), c, sv, ac, ag, pd);
+	fflush(stderr);
+}
+
+static int
+bth_SecItemAdd(const void *a, const void **r)
+{
+	int st = bth_r_add(a, r);
+	bth_sec_log("SecItemAdd", st, a, (uintptr_t)__builtin_return_address(0));
+	return st;
+}
+
+static int
+bth_SecItemCopyMatching(const void *q, const void **r)
+{
+	int st = bth_r_copy(q, r);
+	bth_sec_log("SecItemCopyMatching", st, q, (uintptr_t)__builtin_return_address(0));
+	return st;
+}
+
+static int
+bth_SecItemDelete(const void *q)
+{
+	int st = bth_r_del(q);
+	bth_sec_log("SecItemDelete", st, q, (uintptr_t)__builtin_return_address(0));
+	return st;
+}
+
+static int
+bth_SecItemUpdate(const void *q, const void *a)
+{
+	int st = bth_r_upd(q, a);
+	bth_sec_log("SecItemUpdate", st, q, (uintptr_t)__builtin_return_address(0));
+	return st;
+}
+
+static int
+bth_MKBDeviceUnlockedSinceBoot(void)
+{
+	static int n;
+	int r = bth_r_mkb();
+	if (n++ < 6) {
+		bth_log("MKBDeviceUnlockedSinceBoot", r);
+	}
+	return r;
+}
+
+static void
+bth_watch_keychain(uintptr_t slide)
+{
+	void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", 1);
+	void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1);
+	void *mkb = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag", 1);
+	if (sec == NULL || cf == NULL) {
+		bth_log("Security/CoreFoundation not found: no keychain log", 0);
+		return;
+	}
+	bth_cfget = (const void *(*)(const void *, const void *))dlsym(cf, "CFDictionaryGetValue");
+	bth_cfstr = (const void *(*)(const void *, const char *, unsigned))dlsym(cf, "CFStringCreateWithCString");
+	bth_cfcstr = (int (*)(const void *, char *, long, unsigned))dlsym(cf, "CFStringGetCString");
+	bth_cftypeid = (unsigned long (*)(const void *))dlsym(cf, "CFGetTypeID");
+	{
+		unsigned long (*st)(void) = (unsigned long (*)(void))dlsym(cf, "CFStringGetTypeID");
+		bth_strtype = st ? st() : 0;
+	}
+	bth_r_add = (int (*)(const void *, const void **))dlsym(sec, "SecItemAdd");
+	bth_r_copy = (int (*)(const void *, const void **))dlsym(sec, "SecItemCopyMatching");
+	bth_r_del = (int (*)(const void *))dlsym(sec, "SecItemDelete");
+	bth_r_upd = (int (*)(const void *, const void *))dlsym(sec, "SecItemUpdate");
+	bth_swap(BTH_GOT_SECADD + slide, (const void *)bth_r_add, (const void *)bth_SecItemAdd, "SecItemAdd GOT slot not swapped");
+	bth_swap(BTH_GOT_SECCOPY + slide, (const void *)bth_r_copy, (const void *)bth_SecItemCopyMatching, "SecItemCopyMatching GOT slot not swapped");
+	bth_swap(BTH_GOT_SECDEL + slide, (const void *)bth_r_del, (const void *)bth_SecItemDelete, "SecItemDelete GOT slot not swapped");
+	bth_swap(BTH_GOT_SECUPD + slide, (const void *)bth_r_upd, (const void *)bth_SecItemUpdate, "SecItemUpdate GOT slot not swapped");
+	if (mkb) {
+		bth_r_mkb = (int (*)(void))dlsym(mkb, "MKBDeviceUnlockedSinceBoot");
+		if (bth_r_mkb) {
+			bth_swap(BTH_GOT_MKBUNLOCK + slide, (const void *)bth_r_mkb, (const void *)bth_MKBDeviceUnlockedSinceBoot,
+			    "MKBDeviceUnlockedSinceBoot GOT slot not swapped");
+		}
+	}
+	bth_log("keychain calls watched", 1);
+}
+
 __attribute__((constructor))
 static void
 bth_init(void)
@@ -269,6 +491,8 @@ bth_init(void)
 		*slot = (const void *)bth_MGIsDeviceOneOfType;
 		(void)mprotect((void *)page, BTH_PAGE, 1 /* READ */);
 		bth_log("GOT slot for MGIsDeviceOneOfType swapped", 1);
+		bth_watch_objc_exceptions();
+		bth_watch_keychain((uintptr_t)_dyld_get_image_vmaddr_slide(i));
 		bth_base = (uintptr_t)mh;
 		bth_swap(BTH_GOT_EXIT + (uintptr_t)_dyld_get_image_vmaddr_slide(i), (const void *)exit,
 		    (const void *)bth_exit, "exit GOT slot not swapped");
