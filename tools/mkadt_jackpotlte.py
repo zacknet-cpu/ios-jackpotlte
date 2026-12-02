@@ -232,6 +232,18 @@ def build():
                 ('graphics-featureset-fallbacks',
                  mkadt.cstr('APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0')),
             ]
+        # 12-02: MGIsDeviceOfType compares a 20-byte blob with
+        # IODeviceTree:/product/product-id; without it every device-type check
+        # fails and CoreMotion/locationd's CLPlatformInfo says hardware type 0
+        # ("Old hardware"): no accelerometer for apps, no orientation. The
+        # value is the one in the phone model's own DeviceTree (not kept in
+        # git): A8_PRODUCT_ID=<40 hex digits>.
+        pid = os.environ.get('A8_PRODUCT_ID', '')
+        if pid:
+            blob = bytes.fromhex(pid)
+            if len(blob) != 20:
+                raise SystemExit('A8_PRODUCT_ID must be 20 bytes (40 hex digits)')
+            props += [('product-id', blob)]
         root.children.append(mkadt.node('product', props))
     return root
 

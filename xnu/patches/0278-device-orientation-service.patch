@@ -1,0 +1,207 @@
+0278: device orientation HID service (Sensor page 0x20 / usage 0x8A, Built-In), the iPhone X AOP's
+"AOO": with /product/product-id = D22's, CLPlatformInfo gives hardware type 103 (motion caps bit 6)
+and locationd takes the orientation ready-made from this service: kIOHIDEventTypeOrientation,
+CMUsage, field 0xa0004 = 100 + CLDeviceOrientation. Worked out from the accelerometer samples with
+locationd's software rules (|z| > 0.5 g flat, 0.2 g axis margin, held 0.45 s). a8orient=0 leaves it out.
+
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 930bf96..710b015 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1083,6 +1083,8 @@ SweetHIDSensor::setProperties(OSObject *properties)
+ 	return IOHIDEventService::setProperties(properties);
+ }
+ 
++static void sweet_orientation_accel(const int32_t v[3], uint64_t now);     /* 0278, below */
++
+ /* raw hub sample -> event units: g / rad/s / uT as 16.16, lux + kelvin, near flag */
+ void
+ SweetHIDSensor::sample(void *ctx, uint32_t type, const uint8_t *s, uint32_t size, uint32_t dt)
+@@ -1134,6 +1136,9 @@ SweetHIDSensor::sample(void *ctx, uint32_t type, const uint8_t *s, uint32_t size
+ 		return;
+ 	}
+ 	me->fHave = true;
++	if (type == 1) {
++		sweet_orientation_accel(me->fV, mach_absolute_time());          /* 0278 */
++	}
+ 	ev = me->makeEvent(mach_absolute_time());
+ 	if (ev == NULL) {
+ 		return;
+@@ -1190,6 +1195,151 @@ SweetHIDSensor::makeEvent(uint64_t ts)
+ 	return ev;
+ }
+ 
++/*
++ * 0278: device orientation, as the iPhone X's AOP gives it. With /product/product-id = D22's,
++ * CLPlatformInfo says hardware type 103, whose motion caps have bit 6: locationd then takes the
++ * orientation ready-made (CLOrientationNotifier "AOO" path, research/p12b-orientation-re.md) from
++ * an HID service matched as Sensor page 0x20 / usage 0x8A (DeviceOrientation) with Built-In = true,
++ * whose events are kIOHIDEventTypeOrientation (10), orientationType CMUsage (1), field 0xa0004 =
++ * 100 + CLDeviceOrientation (101 portrait, 102 upside down, 103 / 104 landscape x < 0 / x > 0,
++ * 105 face up, 106 face down; locationd takes 0x63..0x6a). Worked out here from the
++ * accelerometer samples (iOS sign, 16.16 g) with locationd's own software rules, held 0.45 s.
++ */
++class SweetHIDOrientation : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDOrientation);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = NULL,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void accel(const int32_t v[3], uint64_t now);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0x20; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0x8a; }
++	virtual OSString *getProduct() APPLE_KEXT_OVERRIDE { return OSString::withCString("Device Orientation"); }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 100000; }
++private:
++	IOHIDEvent *makeEvent(uint64_t ts, uint32_t o);
++	volatile uint32_t fOrientation;         /* the reported one, 0 = not known yet */
++	uint32_t fCandidate;
++	uint64_t fCandidateSince;
++	uint64_t fHold;
++	uint32_t fChanges;
++};
++OSDefineMetaClassAndStructors(SweetHIDOrientation, IOHIDEventService);
++
++static SweetHIDOrientation *gSweetOrientation;
++
++static void
++sweet_orientation_accel(const int32_t v[3], uint64_t now)
++{
++	SweetHIDOrientation *o = gSweetOrientation;
++	if (o != NULL) {
++		o->accel(v, now);
++	}
++}
++
++bool
++SweetHIDOrientation::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);     /* the base sets it too; locationd matches on it */
++	nanoseconds_to_absolutetime(450ULL * NSEC_PER_MSEC, &fHold);
++	return true;
++}
++
++IOHIDEvent *
++SweetHIDOrientation::makeEvent(uint64_t ts, uint32_t o)
++{
++	IOHIDEvent *ev = IOHIDEvent::orientationEvent(ts, kIOHIDOrientationTypeCMUsage);
++	if (ev != NULL) {
++		ev->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage, (SInt32)(100 + o), 0);
++	}
++	return ev;
++}
++
++/* locationd's software detector (CLOrientationDetector::calcOrientation): flat when |z| > 0.5 g
++ * (z < 0 face up), else the larger of |x| and |y| decides; a change needs 0.2 g of margin between
++ * the two axes (no flapping at 45 degrees) and has to hold for 0.45 s. */
++void
++SweetHIDOrientation::accel(const int32_t v[3], uint64_t now)
++{
++	const int32_t half = 32768, margin = 13107;     /* 0.5 g, 0.2 g in 16.16 */
++	int32_t ax = v[0] < 0 ? -v[0] : v[0], ay = v[1] < 0 ? -v[1] : v[1];
++	uint32_t c;
++
++	if (v[2] < -half) {
++		c = 5;
++	} else if (v[2] > half) {
++		c = 6;
++	} else if (ay >= ax + margin) {
++		c = v[1] < 0 ? 1 : 2;
++	} else if (ax >= ay + margin) {
++		c = v[0] < 0 ? 3 : 4;
++	} else {
++		c = fCandidate;         /* near 45 degrees: keep what is pending */
++	}
++	if (c == 0) {
++		return;
++	}
++	if (c != fCandidate) {
++		fCandidate = c;
++		fCandidateSince = now;
++		return;
++	}
++	if (c == fOrientation || now - fCandidateSince < fHold) {
++		return;
++	}
++	fOrientation = c;
++	if (fChanges++ < 200) {
++		IOLog("SWEET SENSORS: Device Orientation: %u (x %d y %d z %d / 65536 g)\n", c, v[0], v[1], v[2]);
++	}
++	IOHIDEvent *ev = makeEvent(now, c);
++	if (ev != NULL) {
++		dispatchEvent(ev);
++		ev->release();
++	}
++}
++
++/* a new client (ReportInterval) gets the current orientation at once */
++IOReturn
++SweetHIDOrientation::setProperties(OSObject *properties)
++{
++	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
++	if (dict != NULL) {
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(dict);
++		OSSymbol *key;
++		while (it != NULL && (key = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
++			OSNumber *v = OSDynamicCast(OSNumber, dict->getObject(key));
++			IOLog("SWEET SENSORS: Device Orientation: set %s%s%llu\n", key->getCStringNoCopy(),
++			    v ? " = " : "", v ? v->unsigned64BitValue() : 0ULL);
++		}
++		OSSafeReleaseNULL(it);
++	}
++	uint32_t o = fOrientation;
++	if (o != 0) {
++		IOHIDEvent *ev = makeEvent(mach_absolute_time(), o);
++		if (ev != NULL) {
++			dispatchEvent(ev);
++			ev->release();
++		}
++	}
++	return IOHIDEventService::setProperties(properties);
++}
++
++IOHIDEvent *
++SweetHIDOrientation::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused,
++    IOOptionBits options __unused)
++{
++	uint32_t o = fOrientation;
++	if (type != kIOHIDEventTypeOrientation || o == 0) {
++		return NULL;
++	}
++	return makeEvent(mach_absolute_time(), o);
++}
++
+ /* a polled client gets the last sample */
+ IOHIDEvent *
+ SweetHIDSensor::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused,
+@@ -1321,6 +1471,25 @@ SweetSensors::publish()
+ 		s->release();
+ 		made++;
+ 	}
++	/* 0278: the device orientation service (0x20/0x8a) rides on the accelerometer; a8orient=0 leaves
++	 * it out. It needs accelerometer samples flowing: a8ssphid=2 (the everyday args) runs it always. */
++	uint32_t orient = 1;
++	(void)PE_parse_boot_argn("a8orient", &orient, sizeof(orient));
++	if (orient != 0 && (pick & 1u) && (mask & (1ULL << kSweetSensors[0].sspType))) {
++		SweetHIDOrientation *o = OSTypeAlloc(SweetHIDOrientation);
++		if (o != NULL && o->init() && o->attach(this)) {
++			if (o->start(this)) {
++				o->registerService();
++				fServices->setObject(o);
++				gSweetOrientation = o;
++				IOLog("SWEET SENSORS: Device Orientation (0x20/0x8a, Built-In) published%s\n",
++				    fMode == 2 ? "" : " (gets samples only while the accelerometer runs)");
++			} else {
++				o->detach(this);
++			}
++		}
++		OSSafeReleaseNULL(o);
++	}
+ 	IOLog("SWEET SENSORS: %u of %u sensor services published (0xff00/3,9,10,4,8), mode %d (%s)\n",
+ 	    made, SWEET_SENSOR_COUNT, fMode, fMode == 2 ? "all running" : "on demand");
+ }
