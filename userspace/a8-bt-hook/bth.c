@@ -185,12 +185,22 @@ bth_socket(int d, int t, int p)
 }
 
 static int
-bth_ioctl(int fd, unsigned long req, void *arg)
+bth_ioctl(int fd, unsigned long req, ...)
 {
+	/* 12-02 night: ioctl is variadic; on Apple arm64 the third argument is on the stack, so a
+	 * non-variadic wrapper read a wrong pointer (4 bytes into bluetoothd's ctl_info: the kernel
+	 * saw "apple.uart.bluetooth" and wrote the id where bluetoothd did not look -> connect with
+	 * id 0, ENOENT, try 48). */
+	__builtin_va_list ap;
+	void *arg;
+	__builtin_va_start(ap, req);
+	arg = __builtin_va_arg(ap, void *);
+	__builtin_va_end(ap);
 	int r = ioctl(fd, req, arg), e = *__error();
 
 	if (req == 0xc0644e03UL && bth_netlog++ < 12) {   /* CTLIOCGINFO { id, name[96] } */
-		fprintf(stderr, "A8 BTH: CTLIOCGINFO(%.96s) = %d errno %d\n", (const char *)arg + 4, r, r < 0 ? e : 0);
+		fprintf(stderr, "A8 BTH: CTLIOCGINFO(%.96s) = %d errno %d id %u\n", (const char *)arg + 4, r, r < 0 ? e : 0,
+		    *(const unsigned int *)arg);
 	}
 	*__error() = e;
 	return r;
@@ -203,7 +213,8 @@ bth_connect(int fd, const void *sa, unsigned int len)
 	const unsigned char *b = sa;
 
 	if (b != NULL && len >= 2 && b[1] == 32 && bth_netlog++ < 12) {   /* AF_SYSTEM */
-		fprintf(stderr, "A8 BTH: connect(AF_SYSTEM, len %u) = %d errno %d\n", len, r, r < 0 ? e : 0);
+		fprintf(stderr, "A8 BTH: connect(AF_SYSTEM, len %u, sysaddr %u id %u unit %u) = %d errno %d\n", len,
+		    (unsigned)(b[2] | b[3] << 8), *(const unsigned int *)(b + 4), *(const unsigned int *)(b + 8), r, r < 0 ? e : 0);
 	}
 	*__error() = e;
 	return r;

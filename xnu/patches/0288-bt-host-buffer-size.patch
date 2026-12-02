@@ -1,0 +1,27 @@
+0288: BT H4: HCI Host Buffer Size (0x0c33) and Set Controller To Host Flow Control (0x0c31) answered
+with success in the kernel, not sent: the SCSC firmware says 0x01 unknown command to 0x0c33 and
+bluetoothd restarts on that (try 48, after 19 good init commands).
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index a1fb2c6..996b303 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -1290,6 +1290,18 @@ a5h4_tx_packet(const uint8_t *b0, uint32_t n)
+ 	if (b[0] == 0x01) {
+ 		uint16_t op = (uint16_t)(b[1] | (b[2] << 8));
+ 
++		/* 0288: the SCSC firmware answers HCI Host Buffer Size (0x0c33) with 0x01 "unknown
++		 * command" and bluetoothd restarts on that (try 48).  It only tells the controller
++		 * the host's buffer sizes for host flow control, which stays off unless 0x0c31 turns it
++		 * on (also answered here, so it stays off); answered with success here, not sent. */
++		if (op == 0x0c33 || op == 0x0c31) {
++			a5h4.cmds++;
++			a5h4_answer(op, 0x00, false, 0);
++			if (a5h4.logged_vendor++ < A5H4_LOG_MAX) {
++				printf("A5XELTE BT: 0x%04x answered here (host flow control, not sent to the chip)\n", op);
++			}
++			return;
++		}
+ 		a5h4.cmds++;
+ 		if ((op >> 10) == 0x3f) {
+ 			a5h4.vendor++;
