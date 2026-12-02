@@ -1,0 +1,106 @@
+0279: Wi-Fi simulator wifid watchdog. The wifid launchd starts at boot binds to en0 (gets 12, 96,
+97, twice) and then never asks POWER (19): Settings' Wi-Fi pane crashes and the Control Center tile
+is black (tries 37-39). A wifid started later (console "kill wifid") runs and asks POWER right
+after its second bind. So 30 s after a VIRTUAL_IF_PARENT get from a wifid that has not asked POWER,
+the kernel sends that wifid SIGKILL (launchd restarts it), at most twice a boot. Simulator only;
+a8wifirestart=0 turns it off.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 4a176ea..fc76253 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -51,6 +51,7 @@
+ #include <sys/kpi_socket.h>
+ #include <kern/thread_call.h>
+ #include <kern/clock.h>
++#include <sys/signalvar.h>      /* 0279: psignal for the wifid watchdog */
+ 
+ /* bsd/net/if.c:3555 dispatches any IOCGROUP == 'i' ioctl to the interface. */
+ #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req)  */
+@@ -411,6 +412,70 @@ a5xelte_wifi_uc_req(int is_set, struct apple80211req *req, uint8_t *out, uint32_
+  * 169.254/16 route competes with ncm0 (169.254.8.2/16, the PC link a8net runs on). configd does
+  * not run IPConfiguration on en0 (no IONetworkInterface, so no network service), so the kernel
+  * gives the address itself; from a thread call, not inside the interface's own ioctl. */
++/* 0279: the wifid that launchd starts at boot binds to en0 (CARD_CAPABILITIES 12,
++ * VIRTUAL_IF_ROLE 96, VIRTUAL_IF_PARENT 97, twice) and then never sends POWER (19):
++ * Settings' Wi-Fi pane crashes, the Control Center tile is black (tries 37-39).  A
++ * wifid started later (console "kill wifid", launchd restarts it) runs: its second
++ * bind is followed by POWER at once.  So: 30 s after a VIRTUAL_IF_PARENT from a
++ * wifid that has not asked POWER, SIGKILL that wifid (launchd starts a new one);
++ * at most twice a boot.  Only in the simulator (this file's interface); boot-arg
++ * a8wifirestart=0 turns it off. */
++static thread_call_t a5wifi_watch_call;
++static int a5wifi_watch_on = 1, a5wifi_watch_pid = -1, a5wifi_watch_power, a5wifi_watch_kills;
++
++static void
++a5wifi_watch_work(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	int pid = a5wifi_watch_pid;
++	char name[20];
++	proc_t p;
++
++	if (a5wifi_watch_power || a5wifi_watch_kills >= 2 || pid <= 1) {
++		return;
++	}
++	p = proc_find(pid);
++	if (p == PROC_NULL) {
++		return;
++	}
++	proc_name(pid, name, sizeof(name));
++	if (strcmp(name, "wifid") == 0) {
++		a5wifi_watch_kills++;
++		printf("A5XELTE WIFI: wifid[%d] bound 30 s ago and never asked POWER: restarting it (%d of 2)\n",
++		    pid, a5wifi_watch_kills);
++		psignal(p, SIGKILL);
++	}
++	proc_rele(p);
++}
++
++static void
++a5wifi_watch(int type, int is_set)
++{
++	int pid;
++
++	if (!a5wifi_watch_on || strcmp(proc_best_name(current_proc()), "wifid") != 0) {
++		return;
++	}
++	pid = proc_selfpid();
++	if (pid != a5wifi_watch_pid) {
++		a5wifi_watch_pid = pid;
++		a5wifi_watch_power = 0;
++	}
++	if (type == 19) {
++		a5wifi_watch_power = 1;
++		return;
++	}
++	if (type == 97 && !is_set && !a5wifi_watch_power && a5wifi_watch_kills < 2) {
++		uint64_t dl;
++		if (a5wifi_watch_call == NULL) {
++			a5wifi_watch_call = thread_call_allocate(a5wifi_watch_work, NULL);
++		}
++		if (a5wifi_watch_call != NULL) {
++			clock_interval_to_deadline(30, NSEC_PER_SEC, &dl);
++			thread_call_enter_delayed(a5wifi_watch_call, dl);
++		}
++	}
++}
++
+ static thread_call_t a5wifi_addr_call;
+ static bool a5wifi_plumbed;
+ 
+@@ -624,6 +689,7 @@ a5wifi_if_ioctl(ifnet_t ifp __unused, unsigned long cmd, void *data)
+ 	} else {
+ 		error = a5wifi_set(req);
+ 	}
++	a5wifi_watch(req->req_type, is_set);
+ 	/* Say each request a bounded number of times: which of them wifid needs
+ 	 * is learned this way (never what a request carries). */
+ 	if (said < 2000) {
+@@ -732,6 +798,7 @@ a5xelte_wifi_probe(void)
+ 	 * mkadt A8_WLAN=1 lets launchd start wifid). */
+ 	int sim = a5xelte_wifi_sim();
+ 	(void)PE_parse_boot_argn("a8wifi", &enabled, sizeof(enabled));
++	(void)PE_parse_boot_argn("a8wifirestart", &a5wifi_watch_on, sizeof(a5wifi_watch_on));
+ 	if (sim) {
+ 		printf("A5XELTE WIFI: a8wifisim=1: en0 only, radio untouched\n");
+ 		enabled = 1;
