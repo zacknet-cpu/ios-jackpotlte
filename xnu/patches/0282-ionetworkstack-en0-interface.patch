@@ -1,0 +1,209 @@
+0282: (1) IONetworkStack IOService (+ user client accepting IOConnectSetCFProperties naming requests):
+configd's InterfaceNamer declares IOKit quiet only after opening it; without one it waited for its
+300 s WaitStackTimeout and every SystemConfiguration interface list (wifid at boot) waited too.
+a8netstack=0 turns it off. (2) When en0 exists: IO80211Controller + IONetworkInterface en0 (type 6,
+unit 0, prefix en, BSD Name en0, built-in, primary, MAC) so SystemConfiguration sees a Wi-Fi
+interface and can give it a network service. (3) en0 gets a link-layer address 02:00:5e:8a:08:02
+(it had none).
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index e05afd1..518b21a 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -754,11 +754,29 @@ a5wifi_if_create(void)
+ 		return ENXIO;
+ 	}
+ 	a5wifi.attached = true;
++	/* 0282: en0 had no link-layer address (ifnet_attach with NULL): configd's SCNetworkInterface
++	 * and a DHCP client want one.  Locally administered; the simulated AP's BSSID is ...:03. */
++	{
++		static const uint8_t mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x8a, 0x08, 0x02 };
++		errno_t e = ifnet_set_lladdr(a5wifi.ifp, mac, ETHER_ADDR_LEN);
++		printf("A5XELTE WIFI: en0 MAC 02:00:5e:8a:08:02 (err %d)\n", e);
++	}
+ 	printf("A5XELTE WIFI: %s attached (radio STUBBED; no wlan service)\n",
+ 	    a5wifi_name);
+ 	return 0;
+ }
+ 
++/* 0282: en0's MAC for the IOKit network interface object (IOKitBSDInit.cpp). */
++int a5xelte_wifi_mac(uint8_t out[6]);
++int
++a5xelte_wifi_mac(uint8_t out[6])
++{
++	if (a5wifi.ifp == NULL) {
++		return ENXIO;
++	}
++	return ifnet_lladdr_copy_bytes(a5wifi.ifp, out, ETHER_ADDR_LEN);
++}
++
+ /* ---- public entry point --------------------------------------------------- */
+ 
+ /* 0262: the simulated station is on with "a8wifisim" 1 OR when the device tree
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 4efcba2..4cc1cdb 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -797,6 +797,153 @@ A8WLANSimInterface::newUserClient(task_t owningTask, void *securityID __unused,
+ 	*handler = uc;
+ 	return kIOReturnSuccess;
+ }
++
++/*
++ * 0282: configd's InterfaceNamer (configd-1241 ifnamer.c) declares IOKit "quiet" only after it
++ * has found and opened the kernel's IONetworkStack (quietCallback: "No network stack object"
++ * -> return); without one it waits for its WaitStackTimeout timer, 300 s.  Every process that
++ * lists network interfaces through SystemConfiguration waits on that key: wifid sat ~300 s
++ * after configd started on every boot (tries 39, 41, 42; 0281 made IOKit itself quiet, the
++ * wait stayed).  This IONetworkStack accepts the open and the naming requests
++ * (IOConnectSetCFProperties { IONetworkStackUserCommand, IORegistryEntryID, IOInterfaceUnit });
++ * our interfaces are named by the kernel already, so it only says what it was asked.
++ * Boot-arg a8netstack=0: not published.
++ *
++ * And, when en0 exists (Wi-Fi sim or radio): an IO80211Controller with an IONetworkInterface
++ * for en0 (IOInterfaceType 6, unit 0, prefix "en", BSD Name en0, built-in, primary, MAC), the
++ * shape SCNetworkInterface's processNetworkInterface reads, so SystemConfiguration sees a Wi-Fi
++ * interface (kSCNetworkInterfaceTypeIEEE80211, controller conforms to IO80211Controller) and
++ * can give it a network service (IPConfiguration, DHCP).  wifid keeps its own service
++ * (A8WLANSimInterface, IO80211InterfaceRole); these two are for configd only.
++ */
++class A8NetworkStackUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(A8NetworkStackUserClient);
++public:
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(A8NetworkStackUserClient, IOUserClient);
++
++IOReturn
++A8NetworkStackUserClient::setProperties(OSObject *properties)
++{
++	static unsigned said;
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSNumber *cmd = d ? OSDynamicCast(OSNumber, d->getObject("IONetworkStackUserCommand")) : NULL;
++	OSNumber *unit = d ? OSDynamicCast(OSNumber, d->getObject("IOInterfaceUnit")) : NULL;
++	if (said++ < 20) {
++		printf("A8 NETSTACK: naming request: command %d unit %d (accepted; the kernel names its own interfaces)\n",
++		    cmd ? (int)cmd->unsigned32BitValue() : -1,
++		    unit ? (int)unit->unsigned32BitValue() : -1);
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++A8NetworkStackUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++class IONetworkStack : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkStack);
++public:
++	virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++OSDefineMetaClassAndStructors(IONetworkStack, IOService);
++
++IOReturn
++IONetworkStack::newUserClient(task_t owningTask, void *securityID __unused, UInt32 type,
++    OSDictionary *properties __unused, IOUserClient **handler)
++{
++	A8NetworkStackUserClient *uc = OSTypeAlloc(A8NetworkStackUserClient);
++	if (uc == NULL || !uc->initWithTask(owningTask, NULL, type) || !uc->attach(this) || !uc->start(this)) {
++		if (uc) {
++			uc->detach(this);
++			uc->release();
++		}
++		return kIOReturnNoMemory;
++	}
++	printf("A8 NETSTACK: user client opened (type %u)\n", (unsigned)type);
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++class IO80211Controller : public IOService
++{
++	OSDeclareDefaultStructors(IO80211Controller);
++};
++OSDefineMetaClassAndStructors(IO80211Controller, IOService);
++
++class IONetworkInterface : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkInterface);
++};
++OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
++
++extern "C" int a5xelte_wifi_mac(uint8_t out[6]);
++
++static void
++a8_publish_network_stack(bool en0)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("a8netstack", &on, sizeof(on));
++	if (!on) {
++		printf("A8 NETSTACK: off (a8netstack=0)\n");
++		return;
++	}
++	IONetworkStack *stack = OSTypeAlloc(IONetworkStack);
++	bool ok = stack && stack->init() && stack->attach(IOService::getServiceRoot());
++	if (ok) {
++		stack->setName("IONetworkStack");
++		stack->registerService();
++	}
++	OSSafeReleaseNULL(stack);
++	printf("A8 NETSTACK: IONetworkStack %s\n", ok ? "published" : "FAILED");
++	if (!en0) {
++		return;
++	}
++	uint8_t mac[6] = { 0 };
++	bool have_mac = a5xelte_wifi_mac(mac) == 0;
++	IO80211Controller *ctl = OSTypeAlloc(IO80211Controller);
++	IONetworkInterface *nif = OSTypeAlloc(IONetworkInterface);
++	OSData *macd = OSData::withBytes(mac, sizeof(mac));
++	ok = ctl && nif && macd && ctl->init() && nif->init();
++	if (ok) {
++		ctl->setName("wlan");
++		ctl->setProperty("IOMACAddress", macd);
++		ctl->setProperty("IOVendor", "A8");
++		ctl->setProperty("IOModel", "Wi-Fi simulator");
++		ctl->setProperty("IOFeatures", 0ULL, 32);
++		nif->setName("en0");
++		nif->setProperty("IOInterfaceType", 6ULL, 32);          /* IFT_ETHER */
++		nif->setProperty("IOInterfaceUnit", 0ULL, 32);
++		nif->setProperty("IOInterfaceNamePrefix", "en");
++		nif->setProperty("IOInterfaceName", "en0");
++		nif->setProperty("BSD Name", "en0");
++		nif->setProperty("IOBuiltin", true);
++		nif->setProperty("IOPrimaryInterface", true);
++		nif->setProperty("IOMACAddress", macd);
++		nif->setProperty("IOMaxTransferUnit", 1500ULL, 32);
++		nif->setProperty("IOMediaAddressLength", 6ULL, 32);
++		nif->setProperty("IOMediaHeaderLength", 14ULL, 32);
++		nif->setProperty("IOLocation", "");
++		ok = ctl->attach(IOService::getServiceRoot()) && nif->attach(ctl);
++	}
++	if (ok) {
++		ctl->registerService();
++		nif->registerService();
++	}
++	printf("A8 NETSTACK: IO80211Controller + IONetworkInterface en0 (MAC %s) %s\n",
++	    have_mac ? "from en0" : "MISSING", ok ? "published" : "FAILED");
++	OSSafeReleaseNULL(ctl);
++	OSSafeReleaseNULL(nif);
++	OSSafeReleaseNULL(macd);
++}
+ #endif /* JACKPOTLTE */
+ 
+ kern_return_t
+@@ -987,6 +1134,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 				OSSafeReleaseNULL(svc);
+ 			}
+ 		}
++		/* 0282: configd's IONetworkStack (+ en0's IONetworkInterface when en0 exists) */
++		a8_publish_network_stack(sim || wifi);
+ 	}
+ 	/* Galaxy A8 2018: KTD2692 flash/torch LED S-Wire line probe,
+ 	 * off unless "a8torch" is 1; it does not drive the LED
