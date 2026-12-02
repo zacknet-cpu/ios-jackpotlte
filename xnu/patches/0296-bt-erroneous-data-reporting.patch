@@ -1,0 +1,65 @@
+0296 (BT): bluetoothd's stack failed its init on OI_HCICMD_WriteDefaultErroneousDataReporting (status 628,
+not listed in the controller's Supported Commands). The kernel sets octet 18 bits 2/3 in the 0x1002 answer and
+answers 0x0c5a/0x0c5b itself; a8btedr=0 turns it off.
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index ffa2e61..a7cb573 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -782,6 +782,19 @@ a5h4_log_event(const uint8_t *e, uint32_t len)
+ 	}
+ }
+ 
++/* 0296: Default Erroneous Data Reporting answered here (a8btedr=0: left to the chip as before). */
++static bool
++a5h4_edr_local(void)
++{
++	static int v = -1;
++	if (v < 0) {
++		int on = 1;
++		(void)PE_parse_boot_argn("a8btedr", &on, sizeof(on));
++		v = on != 0;
++	}
++	return v != 0;
++}
++
+ /* An HCI event ring entry to bluetoothd. */
+ static errno_t
+ a5h4_event_up(volatile uint8_t *td)
+@@ -833,6 +846,16 @@ a5h4_event_up(volatile uint8_t *td)
+ 			a5h4.rx[13] = 0;
+ 		}
+ 	}
++	/* 0296: Read Local Supported Commands (0x1002): octet 18 bit 2/3 = Read/Write Default
++	 * Erroneous Data Reporting (0x0c5a/0x0c5b), answered by this kernel (see a5h4_write). */
++	if (len + 1u >= 7u + 64u && a5h4.rx[1] == 0x0e && a5h4.rx[4] == 0x02 && a5h4.rx[5] == 0x10 &&
++	    a5h4.rx[6] == 0x00) {
++		printf("A5XELTE BT: < supported commands octet 18 = 0x%02x%s\n", a5h4.rx[7 + 18],
++		    a5h4_edr_local() ? ", +0x0c (0x0c5a/0x0c5b answered here)" : "");
++		if (a5h4_edr_local()) {
++			a5h4.rx[7 + 18] |= 0x0c;
++		}
++	}
+ 	e = a5h4_up(a5h4.rx, len + 1u);
+ 	if (e == 0) {
+ 		a5h4.events++;
+@@ -1346,6 +1369,19 @@ a5h4_tx_packet(const uint8_t *b0, uint32_t n)
+ 			}
+ 			return;
+ 		}
++		/* 0296: bluetoothd's stack ends its init with "OI_HCICMD_WriteDefaultErroneousDataReporting
++		 * (status=628)" then "HCI initialization failed" (bth os_log copy, try 59) without sending
++		 * it: the controller's Supported Commands do not list it (bits set in the 0x1002 answer,
++		 * a5h4_event_up).  Erroneous Data Reporting only concerns eSCO voice data, which this
++		 * kernel drops; read (0x0c5a) answers "disabled", write (0x0c5b) success, here. */
++		if (a5h4_edr_local() && (op == 0x0c5a || op == 0x0c5b)) {
++			a5h4.cmds++;
++			a5h4_answer(op, 0x00, false, op == 0x0c5a ? 1 : 0);
++			if (a5h4.logged_vendor++ < A5H4_LOG_MAX) {
++				printf("A5XELTE BT: 0x%04x answered here (erroneous data reporting, not sent to the chip)\n", op);
++			}
++			return;
++		}
+ 		a5h4.cmds++;
+ 		if ((op >> 10) == 0x3f) {
+ 			a5h4.vendor++;

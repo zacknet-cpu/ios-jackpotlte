@@ -471,6 +471,147 @@ bth_watch_keychain(uintptr_t slide)
 	bth_log("keychain calls watched", 1);
 }
 
+/*
+ * 12-02 (diagnosis, user present, full radio OK): bluetoothd's OI stack says WHY its HCI init fails
+ * ("HCI initialization failed", "Stack_Init failed", "... %!") only through os_log, which this port's
+ * console does not show.  Its GOT slots for _os_log_impl/_error/_fault and os_log_type_enabled are
+ * swapped: default/error/fault messages are copied to stderr (console "tee bluetoothd") with their
+ * format and arguments, then passed to the real function.  Arguments not marked public (strings,
+ * objects) are printed as <private>, so device addresses never reach the console.  At most
+ * BTH_OSLOG_MAX lines per process, after that only messages whose format holds "fail"/"rror".
+ */
+#define BTH_GOT_OSLOG_ERR   0x1007f5428UL
+#define BTH_GOT_OSLOG_FAULT 0x1007f5430UL
+#define BTH_GOT_OSLOG       0x1007f5438UL
+#define BTH_GOT_OSLOG_EN    0x1007f6070UL
+#define BTH_OSLOG_MAX       400
+typedef void (*bth_oslog_fn)(void *, void *, unsigned char, const char *, const unsigned char *, unsigned int);
+static bth_oslog_fn bth_r_oslog, bth_r_oslog_err, bth_r_oslog_fault;
+static int (*bth_r_oslog_en)(void *, unsigned char);
+static const void *(*bth_cfdesc)(const void *);
+static int bth_oslog_n;
+
+static int
+bth_has(const char *s, const char *w)
+{
+	size_t i, j;
+	for (i = 0; s[i]; i++) {
+		for (j = 0; w[j] && s[i + j] == w[j]; j++) {
+		}
+		if (!w[j]) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+bth_oslog_print(const char *kind, const char *fmt, const unsigned char *b, unsigned int size)
+{
+	unsigned int off = 2, k, n;
+	if (fmt == NULL) {
+		return;
+	}
+	if (bth_oslog_n >= BTH_OSLOG_MAX && !bth_has(fmt, "fail") && !bth_has(fmt, "rror") && !bth_has(fmt, "Fail")) {
+		return;
+	}
+	bth_oslog_n++;
+	fprintf(stderr, "A8 BTH OSLOG %s: %.300s", kind, fmt);
+	n = (b != NULL && size >= 2) ? b[1] : 0;
+	for (k = 0; k < n && off + 2 <= size; k++) {
+		unsigned char d = b[off], sz = b[off + 1];
+		const unsigned char *v = b + off + 2;
+		unsigned int type = d >> 4;
+		int pub = (d & 2) != 0, priv = (d & 1) != 0;
+		if (off + 2 + sz > size) {
+			break;
+		}
+		if (type == 0 && !priv) {               /* scalar */
+			unsigned long long x = 0;
+			unsigned int i;
+			for (i = 0; i < sz && i < 8; i++) {
+				x |= (unsigned long long)v[i] << (8 * i);
+			}
+			fprintf(stderr, " | %lld (0x%llx)", sz == 4 ? (long long)(int)x : (long long)x, x);
+		} else if (type == 2 && pub && sz == 8) {       /* C string */
+			const char *str = *(const char * const *)v;
+			fprintf(stderr, " | \"%.200s\"", str ? str : "(null)");
+		} else if (type == 4 && pub && sz == 8 && bth_cfdesc && bth_cfcstr) {  /* object */
+			const void *o = *(const void * const *)v, *ds = o ? bth_cfdesc(o) : NULL;
+			char tmp[200];
+			if (ds && bth_cfcstr(ds, tmp, sizeof(tmp), 0x08000100)) {
+				fprintf(stderr, " | @\"%s\"", tmp);
+			} else {
+				fprintf(stderr, " | @?");
+			}
+		} else {
+			fprintf(stderr, " | <private>");
+		}
+		off += 2 + sz;
+	}
+	fprintf(stderr, "\n");
+}
+
+static void
+bth_oslog(void *dso, void *log, unsigned char t, const char *f, const unsigned char *b, unsigned int s)
+{
+	bth_oslog_print("default", f, b, s);
+	bth_r_oslog(dso, log, t, f, b, s);
+}
+
+static void
+bth_oslog_err(void *dso, void *log, unsigned char t, const char *f, const unsigned char *b, unsigned int s)
+{
+	bth_oslog_print("ERROR", f, b, s);
+	bth_r_oslog_err(dso, log, t, f, b, s);
+}
+
+static void
+bth_oslog_fault(void *dso, void *log, unsigned char t, const char *f, const unsigned char *b, unsigned int s)
+{
+	bth_oslog_print("FAULT", f, b, s);
+	bth_r_oslog_fault(dso, log, t, f, b, s);
+}
+
+static int
+bth_oslog_en(void *log, unsigned char t)
+{
+	if (t == 0 || t == 0x10 || t == 0x11) {   /* default, error, fault: always (copied to stderr) */
+		return 1;
+	}
+	return bth_r_oslog_en(log, t);
+}
+
+static void
+bth_watch_oslog(uintptr_t slide)
+{
+	void *sys = dlopen("/usr/lib/libSystem.B.dylib", 1);
+	void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1);
+	if (sys == NULL) {
+		bth_log("libSystem not opened: no os_log copy", 0);
+		return;
+	}
+	bth_r_oslog = (bth_oslog_fn)dlsym(sys, "_os_log_impl");
+	bth_r_oslog_err = (bth_oslog_fn)dlsym(sys, "_os_log_error_impl");
+	bth_r_oslog_fault = (bth_oslog_fn)dlsym(sys, "_os_log_fault_impl");
+	bth_r_oslog_en = (int (*)(void *, unsigned char))dlsym(sys, "os_log_type_enabled");
+	if (cf) {
+		bth_cfdesc = (const void *(*)(const void *))dlsym(cf, "CFCopyDescription");
+		if (bth_cfcstr == NULL) {
+			bth_cfcstr = (int (*)(const void *, char *, long, unsigned))dlsym(cf, "CFStringGetCString");
+		}
+	}
+	if (!bth_r_oslog || !bth_r_oslog_err || !bth_r_oslog_fault || !bth_r_oslog_en) {
+		bth_log("os_log functions not found: no os_log copy", 0);
+		return;
+	}
+	bth_swap(BTH_GOT_OSLOG + slide, (const void *)bth_r_oslog, (const void *)bth_oslog, "_os_log_impl GOT slot not swapped");
+	bth_swap(BTH_GOT_OSLOG_ERR + slide, (const void *)bth_r_oslog_err, (const void *)bth_oslog_err, "_os_log_error_impl GOT slot not swapped");
+	bth_swap(BTH_GOT_OSLOG_FAULT + slide, (const void *)bth_r_oslog_fault, (const void *)bth_oslog_fault, "_os_log_fault_impl GOT slot not swapped");
+	bth_swap(BTH_GOT_OSLOG_EN + slide, (const void *)bth_r_oslog_en, (const void *)bth_oslog_en, "os_log_type_enabled GOT slot not swapped");
+	bth_log("os_log copied to stderr", 1);
+}
+
 __attribute__((constructor))
 static void
 bth_init(void)
@@ -515,6 +656,7 @@ bth_init(void)
 		    (const void *)bth_connect, "connect GOT slot not swapped");
 		bth_swap(BTH_GOT_IOCTL + (uintptr_t)_dyld_get_image_vmaddr_slide(i), (const void *)ioctl,
 		    (const void *)bth_ioctl, "ioctl GOT slot not swapped");
+		bth_watch_oslog((uintptr_t)_dyld_get_image_vmaddr_slide(i));
 		return;
 	}
 	bth_log("loaded; no main executable found", 0);
