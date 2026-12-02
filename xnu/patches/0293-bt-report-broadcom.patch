@@ -1,0 +1,30 @@
+0293 (experiment, BT slots only): Read Local Version reports manufacturer 15 (Broadcom) instead of 117 so
+bluetoothd's BCM init path runs; a8btmfr=N / a8btmfr=0 (unchanged).
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index 996b303..0aa9e32 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -789,6 +789,22 @@ a5h4_event_up(volatile uint8_t *td)
+ 	for (i = 0; i < len; i++) {
+ 		a5h4.rx[1 + i] = d[i];
+ 	}
++	/* 0293 (experiment): bluetoothd (BCM_4355C0 path, our hook's type 12) ends its HCI init with
++	 * "HCI initialization failed" right after the host flow-control commands, without sending a
++	 * vendor command; the controller says manufacturer 117 (Samsung).  Report Broadcom (15) in
++	 * Read Local Version Information so its Broadcom init runs (vendor commands are answered by
++	 * this kernel, a8btvendor=0).  a8btmfr=N sets another value, a8btmfr=0 leaves it alone. */
++	if (len + 1u >= 15 && a5h4.rx[1] == 0x0e && a5h4.rx[4] == 0x01 && a5h4.rx[5] == 0x10) {
++		static int mfr = -1;
++		if (mfr < 0) {
++			mfr = 15;
++			(void)PE_parse_boot_argn("a8btmfr", &mfr, sizeof(mfr));
++		}
++		if (mfr > 0) {
++			a5h4.rx[11] = (uint8_t)mfr;             /* manufacturer, little endian */
++			a5h4.rx[12] = (uint8_t)(mfr >> 8);
++		}
++	}
+ 	e = a5h4_up(a5h4.rx, len + 1u);
+ 	if (e == 0) {
+ 		a5h4.events++;
