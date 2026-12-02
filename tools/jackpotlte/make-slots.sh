@@ -8,6 +8,16 @@
 #       a slot image for the console's "bput" (tools/jackpotlte/a8slot.py)
 # The ADT comes from tools/mkadt_jackpotlte.py as in make-boot.sh.
 set -euo pipefail
+# The phone's identity is the island device (artwork subtype 2556). A slot
+# built without it makes iOS cache "no island" in MobileGestalt, and later
+# good slots inherit that cache (12-01: slots 0269-0274). Default it here;
+# A8_ARTWORK_SUBTYPE=none builds a slot without the /product subtype.
+: "${A8_ARTWORK_SUBTYPE:=2556}"
+if [ "$A8_ARTWORK_SUBTYPE" = none ]; then
+	unset A8_ARTWORK_SUBTYPE
+else
+	export A8_ARTWORK_SUBTYPE
+fi
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 mode=${1:-}
 shift || true
