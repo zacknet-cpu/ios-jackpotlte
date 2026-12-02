@@ -1,0 +1,25 @@
+0294 (log only): the Read Buffer Size (0x1005) and LE Read Buffer Size (0x2002) answers are decoded
+in the console every bluetoothd session (bluetoothd fails its HCI init right after 0x1005).
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index 0aa9e32..6009981 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -738,6 +738,17 @@ a5h4_log_event(const uint8_t *e, uint32_t len)
+ 		    "LMP %u sub 0x%04x, manufacturer %u\n", e[6], e[7],
+ 		    e[8] | (e[9] << 8), e[10], e[13] | (e[14] << 8), e[11] | (e[12] << 8));
+ 	}
++	/* 0294: bluetoothd gives up ("HCI initialization failed") right after Read Buffer Size
++	 * (0x1005) and the host-flow commands answered here; log the buffer sizes the firmware
++	 * reports (a zero count would explain it), classic and LE (0x2002), every session. */
++	if (len >= 14 && e[1] == 0x0e && e[4] == 0x05 && e[5] == 0x10) {
++		printf("A5XELTE BT: < read buffer size: status 0x%02x, ACL len %u num %u, SCO len %u num %u\n",
++		    e[6], e[7] | (e[8] << 8), e[10] | (e[11] << 8), e[9], e[12] | (e[13] << 8));
++	}
++	if (len >= 10 && e[1] == 0x0e && e[4] == 0x02 && e[5] == 0x20) {
++		printf("A5XELTE BT: < LE read buffer size: status 0x%02x, LE ACL len %u num %u\n",
++		    e[6], e[7] | (e[8] << 8), e[9]);
++	}
+ 	/* 0270: LE Advertising Reports (meta 0x3e, sub 0x02 legacy / 0x0d extended): counted; the
+ 	 * first 20 logged with their RSSI only -- other people's device addresses are never printed */
+ 	if (len >= 5 && e[1] == 0x3e && (e[3] == 0x02 || e[3] == 0x0d)) {
