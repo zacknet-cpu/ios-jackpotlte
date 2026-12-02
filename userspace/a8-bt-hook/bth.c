@@ -484,7 +484,7 @@ bth_watch_keychain(uintptr_t slide)
 #define BTH_GOT_OSLOG_FAULT 0x1007f5430UL
 #define BTH_GOT_OSLOG       0x1007f5438UL
 #define BTH_GOT_OSLOG_EN    0x1007f6070UL
-#define BTH_OSLOG_MAX       400
+#define BTH_OSLOG_MAX       3000
 typedef void (*bth_oslog_fn)(void *, void *, unsigned char, const char *, const unsigned char *, unsigned int);
 static bth_oslog_fn bth_r_oslog, bth_r_oslog_err, bth_r_oslog_fault;
 static int (*bth_r_oslog_en)(void *, unsigned char);
@@ -509,7 +509,7 @@ static void
 bth_oslog_print(const char *kind, const char *fmt, const unsigned char *b, unsigned int size)
 {
 	unsigned int off = 2, k, n;
-	if (fmt == NULL) {
+	if (fmt == NULL || bth_has(fmt, "PowerManager power state is")) {
 		return;
 	}
 	if (bth_oslog_n >= BTH_OSLOG_MAX && !bth_has(fmt, "fail") && !bth_has(fmt, "rror") && !bth_has(fmt, "Fail")) {
