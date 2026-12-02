@@ -1,0 +1,53 @@
+0277: Wi-Fi sim: ASSOCIATE_RESULT (21) answers APPLE80211_RESULT_SUCCESS = 1 while joined (IO80211 16.5
+maps 1..35 through a table where 1 -> 0; the 0 we sent became -3902, "Unable to join", try 37).
+Also answers the gets wifid sends after a join: AUTH_TYPE (open), POWERSAVE, PROTMODE, DEAUTH, MCS.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index a9c866a..4a176ea 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -230,11 +230,43 @@ a5wifi_fill(struct apple80211req *req, uint8_t *d, uint32_t max, uint32_t *n)
+ 		}
+ 		a5wifi_put32(d, 1); a5wifi_put32(d + 4, 1); a5wifi_put32(d + 8, 54); req->req_val = 54; *n = 24;
+ 		return 0;
+-	case 21:        /* ASSOCIATE_RESULT { version, result }: success while joined */
++	case 21: {      /* ASSOCIATE_RESULT: enum apple80211_assoc_result, SUCCESS = 1 (0277: IO80211
++			 * 16.5 maps req_val 1..35 through a table, 1 -> 0, anything else (0 too) is an
++			 * error: 0 gave -3902 and "Unable to join", try 37), UNSPECIFIED_FAILURE 2 */
++		uint32_t r = a5wifi.assoc ? 1 : 2;
++		a5wifi_put32(d, 1); a5wifi_put32(d + 4, r); req->req_val = (int32_t)r; *n = 8;
++		return 0;
++	}
+ 	case 50:        /* ASSOCIATION_STATUS: 0 = success */
+ 		a5wifi_put32(d, 1); a5wifi_put32(d + 4, a5wifi.assoc ? 0 : 1);
+ 		req->req_val = a5wifi.assoc ? 0 : 1; *n = 8;
+ 		return 0;
++	/* 0277: the gets wifid sends right after a join (try 37), open network values */
++	case 2:         /* AUTH_TYPE { version, lower OPEN (1), upper NONE (0) } */
++		if (!a5wifi.assoc) {
++			return ENXIO;
++		}
++		a5wifi_put32(d, 1); a5wifi_put32(d + 4, 1); req->req_val = 1; *n = 12;
++		return 0;
++	case 5:         /* POWERSAVE { version, level 0 = off } */
++		a5wifi_put32(d, 1); req->req_val = 0; *n = 8;
++		return 0;
++	case 6:         /* PROTMODE { version, protmode 0 = off, threshold } */
++		a5wifi_put32(d, 1); req->req_val = 0; *n = 12;
++		return 0;
++	case 29:        /* DEAUTH { version, reason 0, BSSID }: no deauth seen */
++		if (!a5wifi.assoc) {
++			return ENXIO;
++		}
++		a5wifi_put32(d, 1);
++		d[8] = 0x02; d[9] = 0x00; d[10] = 0x5e; d[11] = 0x8a; d[12] = 0x08; d[13] = 0x03; *n = 14;
++		return 0;
++	case 57:        /* MCS { version, index }: 11g, no MCS -> index 0 */
++		if (!a5wifi.assoc) {
++			return ENXIO;
++		}
++		a5wifi_put32(d, 1); req->req_val = 0; *n = 8;
++		return 0;
+ 	case 115:       /* POWER_DEBUG_INFO (len 1288): version 1, nothing to report */
+ 		a5wifi_put32(d, 1); *n = max < 1288 ? max : 1288;
+ 		return 0;
