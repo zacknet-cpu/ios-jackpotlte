@@ -1,0 +1,61 @@
+0286: bluetoothd 16.7 asks CTLIOCGINFO for "apple.uart.bluetooth" (drops "com."): register the H4 kernel
+control under that name too; replies go through the control the client connected to.
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index 964aef5..a1fb2c6 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -673,6 +673,8 @@ static struct a5h4_conn {
+ 
+ static struct {
+ 	kern_ctl_ref      ctl;
++	kern_ctl_ref      ctl_alias;    /* 0286: "apple.uart.bluetooth" */
++	kern_ctl_ref      client_ref;   /* 0286: the control the client connected through */
+ 	volatile uint32_t unit;         /* the connected client, 0: none */
+ 	bool              vendor_on;    /* a8btvendor=1 */
+ 	bool              listen_only;  /* 0270: a8btlisten (default 1): nothing that transmits */
+@@ -711,11 +713,11 @@ a5h4_up(const uint8_t *pkt, size_t len)
+ 	uint32_t unit = a5h4.unit;
+ 	errno_t e;
+ 
+-	if (unit == 0 || a5h4.ctl == NULL) {
++	if (unit == 0 || a5h4.client_ref == NULL) {
+ 		a5h4.dropped++;
+ 		return 0;
+ 	}
+-	e = ctl_enqueuedata(a5h4.ctl, unit, __DECONST(void *, pkt), len, 0);
++	e = ctl_enqueuedata(a5h4.client_ref, unit, __DECONST(void *, pkt), len, 0);
+ 	if (e == ENOBUFS) {
+ 		a5h4.full++;
+ 		return ENOBUFS;
+@@ -1363,7 +1365,7 @@ a5h4_tx_parse(void)
+ /* ---- the kernel control ---- */
+ 
+ static errno_t
+-a5h4_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unitinfo)
++a5h4_connect(kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
+ {
+ 	lck_mtx_lock(&a5h4_lock);
+ 	if (a5h4.unit != 0) {
+@@ -1373,6 +1375,7 @@ a5h4_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unitinf
+ 	*unitinfo = NULL;
+ 	a5h4_flush_locked();
+ 	a5h4.unit = sac->sc_unit;
++	a5h4.client_ref = ref;
+ 	lck_mtx_unlock(&a5h4_lock);
+ 	printf("A5XELTE BT: %s: a client connected (unit %u)\n", A5H4_CTL_NAME, sac->sc_unit);
+ 	return 0;
+@@ -1487,6 +1490,13 @@ a5h4_start(void)
+ 		    A5H4_CTL_NAME, e);
+ 		return;
+ 	}
++	/* 0286: bluetoothd 16.7's POSIX transport asks CTLIOCGINFO for "apple.uart.bluetooth" (it
++	 * drops "com." from BT_HCI_TRANSPORT's name; try 46: ENOENT).  Same callbacks under that
++	 * name; replies go through whichever control the client connected to. */
++	strlcpy(reg.ctl_name, "apple.uart.bluetooth", sizeof(reg.ctl_name));
++	e = ctl_register(&reg, &a5h4.ctl_alias);
++	printf("A5XELTE BT: host side: alias kernel control apple.uart.bluetooth %s (%d)\n",
++	    e == 0 ? "registered" : "NOT registered", e);
+ 	if (a8_bluetooth_publish(a5bt.address, A5H4_SPEED) != 0) {
+ 		printf("A5XELTE BT: host side: the IOService \"bluetooth\" was not published\n");
+ 	}
