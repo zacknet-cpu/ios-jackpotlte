@@ -175,6 +175,21 @@ def build():
             ('device_type', mkadt.cstr('wlan')),
             ('local-mac-address', bytes([0x02, 0x00, 0x5e, 0x8a, 0x08, 0x03])),
         ]))
+    # Bluetooth to iOS (12-02): libMobileGestalt answers "bluetooth" /
+    # "bluetooth-le" false ("Could not get bluetooth address": it reads
+    # mac-address-bluetooth0 from /chosen), so Control Center shows the
+    # Bluetooth tile inoperative and Settings has no Bluetooth row, while
+    # bluetoothd itself runs (xnu 0301, try 65) but logs "Unable to match
+    # bluetooth service in device tree". Opt-in A8_BT=1: a locally
+    # administered address (not the chip's) in /chosen and an
+    # /arm-io/bluetooth node.
+    if os.environ.get('A8_BT', '0') == '1':
+        set_prop(chosen, 'mac-address-bluetooth0', bytes([0x02, 0x00, 0x5e, 0x8a, 0x08, 0x04]))
+        arm_io.children.append(mkadt.node('bluetooth', [
+            ('compatible', mkadt.cstr('bluetooth,a8')),
+            ('device_type', mkadt.cstr('bluetooth')),
+            ('local-mac-address', bytes([0x02, 0x00, 0x5e, 0x8a, 0x08, 0x04])),
+        ]))
     # The framebuffer is confirmed live: after the DECON trigger the loader's
     # banner appears at 0xec000000 (phone screen, 2026-11-08). The A5XELTE
     # serial driver looks for "a5xelte-fbcon" with reg/width/height/stride.
