@@ -1,0 +1,261 @@
+0284: the Wi-Fi simulator answers DHCP (DISCOVER -> OFFER, REQUEST -> ACK: 10.88.0.2/24, router and DNS
+10.88.0.1, lease 1 day) and ARP for 10.88.0.1 (AP MAC 02:00:5e:8a:08:03) while joined, so IPConfiguration
+on en0 (network service from 0282) gets an address and Settings' Wi-Fi row can finish joining (no
+internet behind it). Replies go to ifnet_input from a thread call. a8wifidhcp=0 turns it off.
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 518b21a..247ac31 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -32,6 +32,7 @@
+ #include <sys/systm.h>
+ #include <sys/errno.h>
+ #include <sys/mbuf.h>
++#include <sys/kpi_mbuf.h>       /* 0284: mbuf KPIs for the simulated DHCP/ARP replies */
+ #include <sys/kern_event.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+@@ -624,11 +625,242 @@ a5wifi_set(struct apple80211req *req)
+ 		return EOPNOTSUPP;
+ 	}
+ }
++/*
++ * 0284: the simulated network answers DHCP and ARP.  Joined to A8-SIM, iOS's IPConfiguration
++ * (configd, now that en0 is an IONetworkInterface with a network service, 0282) sends DHCP
++ * DISCOVER/REQUEST on en0; with nobody answering, the Settings row kept its spinner.  While
++ * joined, a DHCP DISCOVER gets an OFFER and a REQUEST an ACK for 10.88.0.2/24, router and DNS
++ * 10.88.0.1 (nothing behind them: "No Internet Connection" is the expected end state), lease
++ * one day; an ARP request for 10.88.0.1 gets the AP's MAC (02:00:5e:8a:08:03).  Replies are
++ * built here and handed to en0's input from a thread call (not from inside the output path).
++ * a8wifidhcp=0 turns it off.
++ */
++#define A5SIM_NET       0x0a580000u     /* 10.88.0.0 */
++#define A5SIM_ROUTER    (A5SIM_NET | 1)
++#define A5SIM_CLIENT    (A5SIM_NET | 2)
++static const uint8_t a5sim_ap_mac[6] = { 0x02, 0x00, 0x5e, 0x8a, 0x08, 0x03 };
++static int a5sim_dhcp_on = 1, a5sim_dhcp_parsed;
++static thread_call_t a5sim_reply_call;
++static uint8_t a5sim_reply[600];
++static uint32_t a5sim_reply_len;        /* 0 = nothing queued */
++static unsigned a5sim_said;
++
++static void
++a5sim_put32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
++}
++
++static uint16_t
++a5sim_ipsum(const uint8_t *h, int n)
++{
++	uint32_t sum = 0;
++	for (int i = 0; i < n; i += 2) {
++		sum += (uint32_t)((h[i] << 8) | h[i + 1]);
++	}
++	while (sum >> 16) {
++		sum = (sum & 0xffff) + (sum >> 16);
++	}
++	return (uint16_t)~sum;
++}
++
++static void
++a5sim_reply_work(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	uint8_t frame[600];
++	uint32_t len;
++	mbuf_t m = NULL;
++
++	lck_mtx_lock(a5wifi.lock);
++	len = a5sim_reply_len;
++	if (len) {
++		memcpy(frame, a5sim_reply, len);
++	}
++	a5sim_reply_len = 0;
++	lck_mtx_unlock(a5wifi.lock);
++	if (len == 0 || a5wifi.ifp == NULL || !a5wifi.assoc) {
++		return;
++	}
++	if (mbuf_allocpacket(MBUF_DONTWAIT, len, NULL, &m) != 0 || m == NULL) {
++		return;
++	}
++	if (mbuf_copyback(m, 0, len, frame, MBUF_DONTWAIT) != 0) {
++		mbuf_freem(m);
++		return;
++	}
++	mbuf_pkthdr_setrcvif(m, a5wifi.ifp);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
++	mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
++	mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
++	(void)ifnet_input(a5wifi.ifp, m, NULL);
++}
++
++static void
++a5sim_queue(const uint8_t *frame, uint32_t len)
++{
++	if (len > sizeof(a5sim_reply)) {
++		return;
++	}
++	if (a5sim_reply_call == NULL) {
++		a5sim_reply_call = thread_call_allocate(a5sim_reply_work, NULL);
++		if (a5sim_reply_call == NULL) {
++			return;
++		}
++	}
++	lck_mtx_lock(a5wifi.lock);
++	memcpy(a5sim_reply, frame, len);
++	a5sim_reply_len = len;
++	lck_mtx_unlock(a5wifi.lock);
++	thread_call_enter(a5sim_reply_call);
++}
++
++static void
++a5sim_answer_arp(const uint8_t *f, uint32_t n)
++{
++	uint8_t r[42];
++	/* Ethernet 14 + ARP 28: htype 1, ptype 0x800, hlen 6, plen 4, op 1 (request) */
++	if (n < 42 || f[20] != 0 || f[21] != 1) {
++		return;
++	}
++	if (((uint32_t)f[38] << 24 | (uint32_t)f[39] << 16 | (uint32_t)f[40] << 8 | f[41]) != A5SIM_ROUTER) {
++		return;
++	}
++	memcpy(r, f + 6, 6);                    /* to the asker */
++	memcpy(r + 6, a5sim_ap_mac, 6);
++	r[12] = 0x08; r[13] = 0x06;
++	memcpy(r + 14, f + 14, 6);              /* htype, ptype, hlen, plen */
++	r[20] = 0; r[21] = 2;                   /* reply */
++	memcpy(r + 22, a5sim_ap_mac, 6);        /* sender: the router */
++	a5sim_put32(r + 28, A5SIM_ROUTER);
++	memcpy(r + 32, f + 22, 10);             /* target: the asker's MAC and IP */
++	a5sim_queue(r, sizeof(r));
++	if (a5sim_said++ < 20) {
++		printf("A5XELTE WIFI: sim ARP: 10.88.0.1 is-at 02:00:5e:8a:08:03\n");
++	}
++}
++
++static void
++a5sim_answer_dhcp(const uint8_t *f, uint32_t n)
++{
++	const uint8_t *ip = f + 14, *udp, *bp, *opt;
++	uint8_t r[400];
++	uint32_t ihl, o, msgtype = 0, rl;
++	uint8_t reply_type;
++
++	if (n < 14 + 20 + 8 + 240 || (ip[0] >> 4) != 4 || ip[9] != 17) {
++		return;
++	}
++	ihl = (uint32_t)(ip[0] & 15) * 4;
++	udp = ip + ihl;
++	if (14 + ihl + 8 + 240 > n || udp[0] != 0 || udp[1] != 68 || udp[2] != 0 || udp[3] != 67) {
++		return;
++	}
++	bp = udp + 8;
++	if (bp[0] != 1 || bp[236] != 99 || bp[237] != 130 || bp[238] != 83 || bp[239] != 99) {
++		return;
++	}
++	for (opt = bp + 240; opt < f + n && *opt != 255;) {
++		if (*opt == 0) {
++			opt++;
++			continue;
++		}
++		if (opt + 2 > f + n || opt + 2 + opt[1] > f + n) {
++			break;
++		}
++		if (opt[0] == 53 && opt[1] >= 1) {
++			msgtype = opt[2];
++		}
++		opt += 2 + opt[1];
++	}
++	if (msgtype == 1) {
++		reply_type = 2;         /* DISCOVER -> OFFER */
++	} else if (msgtype == 3) {
++		reply_type = 5;         /* REQUEST -> ACK */
++	} else {
++		return;
++	}
++	bzero(r, sizeof(r));
++	/* Ethernet: broadcast (the client has no address yet), from the AP/router */
++	memset(r, 0xff, 6);
++	memcpy(r + 6, a5sim_ap_mac, 6);
++	r[12] = 0x08; r[13] = 0x00;
++	/* BOOTP at 14 + 20 + 8 = 42 */
++	uint8_t *b = r + 42;
++	b[0] = 2; b[1] = 1; b[2] = 6; b[3] = 0;
++	memcpy(b + 4, bp + 4, 4);               /* xid */
++	memcpy(b + 10, bp + 10, 2);             /* flags */
++	a5sim_put32(b + 16, A5SIM_CLIENT);      /* yiaddr */
++	a5sim_put32(b + 20, A5SIM_ROUTER);      /* siaddr */
++	memcpy(b + 28, bp + 28, 16);            /* chaddr */
++	b[236] = 99; b[237] = 130; b[238] = 83; b[239] = 99;
++	o = 240;
++	b[o++] = 53; b[o++] = 1; b[o++] = reply_type;
++	b[o++] = 54; b[o++] = 4; a5sim_put32(b + o, A5SIM_ROUTER); o += 4;
++	b[o++] = 51; b[o++] = 4; a5sim_put32(b + o, 86400); o += 4;
++	b[o++] = 1; b[o++] = 4; a5sim_put32(b + o, 0xffffff00u); o += 4;
++	b[o++] = 3; b[o++] = 4; a5sim_put32(b + o, A5SIM_ROUTER); o += 4;
++	b[o++] = 6; b[o++] = 4; a5sim_put32(b + o, A5SIM_ROUTER); o += 4;
++	b[o++] = 255;
++	if (o < 300) {
++		o = 300;                        /* minimum BOOTP size */
++	}
++	/* UDP 67 -> 68, checksum 0 (allowed on IPv4) */
++	uint8_t *u = r + 34;
++	u[0] = 0; u[1] = 67; u[2] = 0; u[3] = 68;
++	u[4] = (uint8_t)((o + 8) >> 8); u[5] = (uint8_t)(o + 8);
++	/* IPv4 */
++	uint8_t *h = r + 14;
++	h[0] = 0x45; h[2] = (uint8_t)((20 + 8 + o) >> 8); h[3] = (uint8_t)(20 + 8 + o);
++	h[8] = 64; h[9] = 17;
++	a5sim_put32(h + 12, A5SIM_ROUTER);
++	a5sim_put32(h + 16, 0xffffffffu);
++	uint16_t cs = a5sim_ipsum(h, 20);
++	h[10] = (uint8_t)(cs >> 8); h[11] = (uint8_t)cs;
++	rl = 14 + 20 + 8 + o;
++	a5sim_queue(r, rl);
++	if (a5sim_said++ < 20) {
++		printf("A5XELTE WIFI: sim DHCP: %s -> %s 10.88.0.2/24 router/DNS 10.88.0.1\n",
++		    msgtype == 1 ? "DISCOVER" : "REQUEST", reply_type == 2 ? "OFFER" : "ACK");
++	}
++}
++
++static void
++a5sim_answer(mbuf_t m)
++{
++	uint8_t f[600];
++	size_t n;
++
++	if (!a5sim_dhcp_parsed) {
++		(void)PE_parse_boot_argn("a8wifidhcp", &a5sim_dhcp_on, sizeof(a5sim_dhcp_on));
++		a5sim_dhcp_parsed = 1;
++	}
++	if (!a5sim_dhcp_on || !a5wifi.assoc || m == NULL) {
++		return;
++	}
++	n = mbuf_pkthdr_len(m);
++	if (n < 42) {
++		return;
++	}
++	if (n > sizeof(f)) {
++		n = sizeof(f);
++	}
++	if (mbuf_copydata(m, 0, n, f) != 0) {
++		return;
++	}
++	if (f[12] == 0x08 && f[13] == 0x06) {
++		a5sim_answer_arp(f, (uint32_t)n);
++	} else if (f[12] == 0x08 && f[13] == 0x00) {
++		a5sim_answer_dhcp(f, (uint32_t)n);
++	}
++}
++
+ 
+ static errno_t
+ a5wifi_if_output(ifnet_t ifp __unused, mbuf_t m)
+ {
+-	/* No radio yet; drop whatever would be transmitted. */
++	/* No radio yet; whatever would be transmitted is dropped, except what the simulated
++	 * network's DHCP server and router answer (0284). */
++	a5sim_answer(m);
+ 	mbuf_freem(m);
+ 	return 0;
+ }
