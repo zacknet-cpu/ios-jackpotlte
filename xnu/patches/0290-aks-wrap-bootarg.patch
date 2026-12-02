@@ -1,0 +1,29 @@
+0290: boot-arg a8akswrap (default 1); a8akswrap=0 keeps aks_wrap_key/aks_unwrap_key unsupported (the
+software keybag of 0283 off), for a default slot until the user OKs it.
+
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+index e74fde1..4cff195 100644
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -379,11 +379,17 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		ret = sweet_aks_device_state(args);
+ 		break;
+ 	case kAKSWrapKey:
+-		ret = sweet_aks_wrap(args, true);
+-		break;
+-	case kAKSUnwrapKey:
+-		ret = sweet_aks_wrap(args, false);
++	case kAKSUnwrapKey: {
++		/* 0290: a8akswrap=0 keeps the old answer (unsupported), for slots the user has not
++		 * cleared the software keybag for */
++		static int on = -1;
++		if (on < 0) {
++			on = 1;
++			(void)PE_parse_boot_argn("a8akswrap", &on, sizeof(on));
++		}
++		ret = on ? sweet_aks_wrap(args, selector == kAKSWrapKey) : kIOReturnUnsupported;
+ 		break;
++	}
+ 	default:
+ 		ret = kIOReturnUnsupported;
+ 		break;
