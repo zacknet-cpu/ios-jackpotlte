@@ -1,0 +1,31 @@
+0295 (experiment, BT slots): Read Buffer Size reports SCO 64 x 8 instead of the firmware's 0 x 0
+(bluetoothd fails its HCI init right after 0x1005); a8btsco=0 leaves it alone.
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index 6009981..ffa2e61 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -816,6 +816,23 @@ a5h4_event_up(volatile uint8_t *td)
+ 			a5h4.rx[12] = (uint8_t)(mfr >> 8);
+ 		}
+ 	}
++	/* 0295 (experiment): the SCSC firmware answers Read Buffer Size (0x1005) with ACL 1021 x 20
++	 * but SCO 0 x 0 (0294 log, try 58); bluetoothd fails its HCI init right after.  Report SCO
++	 * 64 x 8 (a usual controller value) so a stack that needs SCO buffers goes on; SCO packets
++	 * are still dropped by this kernel (a5h4.sco).  a8btsco=0 leaves the answer alone. */
++	if (len + 1u >= 14 && a5h4.rx[1] == 0x0e && a5h4.rx[4] == 0x05 && a5h4.rx[5] == 0x10 &&
++	    a5h4.rx[6] == 0x00 && a5h4.rx[9] == 0 && a5h4.rx[12] == 0 && a5h4.rx[13] == 0) {
++		static int sco = -1;
++		if (sco < 0) {
++			sco = 1;
++			(void)PE_parse_boot_argn("a8btsco", &sco, sizeof(sco));
++		}
++		if (sco) {
++			a5h4.rx[9] = 64;        /* SCO data packet length */
++			a5h4.rx[12] = 8;        /* total SCO data packets, little endian */
++			a5h4.rx[13] = 0;
++		}
++	}
+ 	e = a5h4_up(a5h4.rx, len + 1u);
+ 	if (e == 0) {
+ 		a5h4.events++;
