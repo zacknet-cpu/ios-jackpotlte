@@ -1,0 +1,40 @@
+0300 (BT experiment): answer to 0xfce2 sub 0x15 (OLYMPIC_ANTENNA_PREF_B) chosen by a8btvsx (1 echo+8 zeros, 2 8 zeros, 3 echo, 0 status only).
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index c8721ea..bcd35f4 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -1415,9 +1415,32 @@ a5h4_tx_packet(const uint8_t *b0, uint32_t n)
+ 				 * _BCM_CreateMultiAdvInstParser asserts on fewer than 1 byte (try 60), so
+ 				 * it gets an instance number 1, 2, ... after the status. */
+ 				static uint8_t a5h4_adv_inst;
+-				uint8_t cc[8] = { 0x04, 0x0e, 0x04, 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x00, 0x00 };
++				static int vsx = -1;
++				uint8_t cc[16] = { 0x04, 0x0e, 0x04, 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x00, 0x00 };
+ 				uint32_t ccn = 7, tries;
+ 
++				/* 0300 (experiment): 0xfce2 sub 0x15 = BD_VSC_OLYMPIC_ANTENNA_PREF_B
++				 * (_BCM_OlympicAntennaPreference, a byte-stream callback): bluetoothd
++				 * gives up on the status-only answer (FWError 140, try 63).  a8btvsx picks
++				 * the answer: 1 = sub-command echoed + 8 zero bytes (default), 2 = 8 zero
++				 * bytes, 3 = echo only, 0 = status only as before. */
++				if (vsx < 0) {
++					vsx = 1;
++					(void)PE_parse_boot_argn("a8btvsx", &vsx, sizeof(vsx));
++				}
++				if (op == 0xfce2 && n > 4 && b[4] == 0x15 && vsx != 0) {
++					if (vsx == 1) {
++						cc[7] = 0x15;
++						ccn = 16;
++					} else if (vsx == 2) {
++						ccn = 15;
++					} else {
++						cc[7] = 0x15;
++						ccn = 8;
++					}
++					cc[2] = (uint8_t)(ccn - 3);
++				}
++
+ 				if (op == 0xfd48 && n > 4 && b[4] == 0x01) {
+ 					if (++a5h4_adv_inst == 0 || a5h4_adv_inst > 15) {
+ 						a5h4_adv_inst = 1;
