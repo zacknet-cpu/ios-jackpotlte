@@ -1,0 +1,27 @@
+0292: attach en0 (Wi-Fi sim) to BPF (DLT_EN10MB): IPConfiguration sends DHCP through BPF and could not open
+it on en0, so DHCP never went out (IPConfigurationBusy forever, try 53).
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index 86cc90f..5b67c01 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -47,6 +47,7 @@
+ #include <sys/sockio.h>
+ #include <sys/proc.h>
+ #include <net/dlil.h>   /* 0269: KEV_DL_LINK_ON/OFF for the simulated join */
++#include <net/bpf.h>    /* 0292: bpfattach */
+ #include <net/kpi_protocol.h>
+ #include <netinet/in.h>
+ #include <sys/kpi_socket.h>
+@@ -1032,6 +1033,11 @@ a5wifi_if_create(void)
+ 		return ENXIO;
+ 	}
+ 	a5wifi.attached = true;
++	/* 0292: attach en0 to BPF.  IPConfiguration's DHCP client sends through BPF on the
++	 * interface (no IPv4 address yet); en0 was never attached, so its BPF open failed and
++	 * DHCP never left (try 53: IPConfigurationBusy, no UDP 68 out). */
++	bpfattach(a5wifi.ifp, DLT_EN10MB, sizeof(struct ether_header));
++	printf("A5XELTE WIFI: en0 attached to BPF (DLT_EN10MB)\n");
+ 	/* 0282: en0 had no link-layer address (ifnet_attach with NULL): configd's SCNetworkInterface
+ 	 * and a DHCP client want one.  Locally administered; the simulated AP's BSSID is ...:03. */
+ 	{
