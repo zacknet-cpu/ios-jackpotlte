@@ -1,0 +1,122 @@
+0281: (1) iOS 16.7 has no IOKit daemon (no kernelmanagerd/kextd), so the registry-root busy hold taken
+in StartIOKitMatching was never released: IOKit never went quiet (a8quiet: IOKitGetBusyState 1, only
+D22AP busy) and wifid waited ~300 s in SCNetworkInterface for configd's InterfaceNamer (Settings Wi-Fi
+pane crash, CC Wi-Fi tile black). Boot-arg a8iokquiet (default 1) skips the hold; a late "daemon
+ready" then skips the matching release. (2) /dev/null tee drops backboardd's AppleSPUHIDStatistics
+"liblog_aop.cpp line 135" asserts (counted, one line per 1000). (3) 0279 wifid watchdog now off by
+default (a8wifirestart=1 turns it on).
+
+diff --git a/bsd/dev/a5xelte_wifi.c b/bsd/dev/a5xelte_wifi.c
+index fc76253..e05afd1 100644
+--- a/bsd/dev/a5xelte_wifi.c
++++ b/bsd/dev/a5xelte_wifi.c
+@@ -421,7 +421,7 @@ a5xelte_wifi_uc_req(int is_set, struct apple80211req *req, uint8_t *out, uint32_
+  * at most twice a boot.  Only in the simulator (this file's interface); boot-arg
+  * a8wifirestart=0 turns it off. */
+ static thread_call_t a5wifi_watch_call;
+-static int a5wifi_watch_on = 1, a5wifi_watch_pid = -1, a5wifi_watch_power, a5wifi_watch_kills;
++static int a5wifi_watch_on = 0 /* 0281: off by default, the stall was the IOKit daemon hold */, a5wifi_watch_pid = -1, a5wifi_watch_power, a5wifi_watch_kills;
+ 
+ static void
+ a5wifi_watch_work(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 6deb63c..084691a 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -473,6 +473,31 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ 					if (error) {
+ 						break;
+ 					}
++#if defined(JACKPOTLTE)
++					/*
++					 * A8 (0281): the AppleSPUHIDStatistics session filter in
++					 * backboardd looks for the AOP "AOP_log" service a few times a
++					 * second and says "AssertMacros: success ... liblog_aop.cpp,
++					 * line: 135" each time (there is no AOP).  Keep those off the
++					 * serial line; count them and say the count every 1000.
++					 */
++					{
++						static const char pat[] = "liblog_aop";
++						const size_t pl = sizeof(pat) - 1;
++						bool hit = false;
++						for (size_t i = 0; !hit && i + pl <= c; i++) {
++							hit = memcmp(buf + i, pat, pl) == 0;
++						}
++						if (hit) {
++							static uint32_t a8_aoplog_dropped;
++							if ((++a8_aoplog_dropped % 1000) == 1) {
++								printf("|%s| (liblog_aop AOP_log asserts: %u so far, not shown)\n",
++								    name, a8_aoplog_dropped);
++							}
++							continue;
++						}
++					}
++#endif
+ 					printf("|%s| %.*s%s", name, (int)c, buf,
+ 					    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
+ 					continue;
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index fed2060..77a7986 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1200,6 +1200,10 @@ IOService::iokitDaemonLaunched(void)
+ 	}
+ 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
+ 	startDeferredMatches();
++#if defined(JACKPOTLTE)
++	extern bool gA8IOKitNoDaemonHold;   /* IOStartIOKit.cpp, 0281: no hold was taken */
++	if (!gA8IOKitNoDaemonHold)
++#endif
+ 	getServiceRoot()->adjustBusy(-1);
+ 	IOService::publishUserResource(gIOResourceIOKitKey);
+ #endif /* !NO_KEXTD */
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index d74c063..67bfd03 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -46,6 +46,9 @@
+ #include <IOKit/IOKitKeysPrivate.h>
+ #include <IOKit/IOInterruptAccountingPrivate.h>
+ #include <IOKit/assert.h>
++#if defined(JACKPOTLTE)
++extern bool gA8IOKitNoDaemonHold;
++#endif
+ #include <sys/conf.h>
+ 
+ #include "IOKitKernelInternal.h"
+@@ -189,6 +192,24 @@ StartIOKitMatching(void)
+ 
+ #if !NO_KEXTD
+ 	if (OSKext::iokitDaemonAvailable()) {
++#if defined(JACKPOTLTE)
++		/*
++		 * A8 (0281): iOS 16.7 has no IOKit daemon (no kernelmanagerd, no kextd), so
++		 * nothing ever sends "daemon ready" and this hold kept the registry root busy
++		 * for good (a8quiet 12-02: IOKitGetBusyState 1, only D22AP busy).  Everything
++		 * that waits for IOKit to be quiet then waits for its own timeout: wifid sat
++		 * ~300 s in SCNetworkInterface's wait for configd's InterfaceNamer (Settings
++		 * Wi-Fi pane crash, Control Center Wi-Fi tile black).  No match was ever
++		 * deferred (no "matching deferred by" in any boot log).  a8iokquiet=0 keeps
++		 * the old hold.
++		 */
++		int a8_iokquiet = 1;
++		(void)PE_parse_boot_argn("a8iokquiet", &a8_iokquiet, sizeof(a8_iokquiet));
++		if (a8_iokquiet) {
++			gA8IOKitNoDaemonHold = true;
++			IOLog("A8 IOKIT: no IOKit daemon on iOS: registry root not held busy (a8iokquiet=1)\n");
++		} else
++#endif
+ 		/* Add a busy count to keep the registry busy until the IOKit daemon has
+ 		 * completely finished launching. This is decremented when the IOKit daemon
+ 		 * messages the kernel after the in-kernel linker has been
+@@ -199,6 +220,10 @@ StartIOKitMatching(void)
+ #endif
+ }
+ 
++#if defined(JACKPOTLTE)
++bool gA8IOKitNoDaemonHold;      /* 0281: read by IOService::iokitDaemonLaunched */
++#endif
++
+ void
+ IORegistrySetOSBuildVersion(char * build_version)
+ {
