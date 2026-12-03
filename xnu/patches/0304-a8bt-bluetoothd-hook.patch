@@ -1,0 +1,62 @@
+0304 (BT default): with a8bt=1 the kernel puts /private/var/bth.dylib (userspace/a8-bt-hook, picks
+controller type 12 UART) into bluetoothd itself, if the file is there and jtexecinject did not name it.
+Without the hook bluetoothd sends vendor 0xfd1b and restarts in a loop (try 74); naming it in the boot-args
+does not fit the 607-character limit next to the locationd hook. a8btbth=0 leaves it out.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 4a3bafa..a6617e4 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5640,6 +5640,7 @@ static TUNABLE(uint32_t, exec_inject_fix, "a8fix", 0);
+  * firmware into it.  And bluetoothd gets its transport (below).
+  */
+ static TUNABLE(uint32_t, exec_a8bt, "a8bt", 0);
++#define A8_BTH_LIBRARY  "/private/var/bth.dylib"	/* 0304 */
+ 
+ static bool
+ exec_a8bt_wants_fix(const char *name, size_t namelen)
+@@ -5779,6 +5780,44 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 			    name != NULL ? name : "?");
+ 		}
+ 	}
++	/*
++	 * 0304: a8bt=1 also puts the bluetoothd hook (userspace/a8-bt-hook) into
++	 * bluetoothd: it picks the controller type (12, UART), without which
++	 * bluetoothd restarts in a loop (try 74).  Naming it in jtexecinject
++	 * does not fit the 607-character boot-args next to the locationd hook.
++	 * Only if the file is there and the boot-args did not name it already;
++	 * a8btbth=0 leaves it out.
++	 */
++	if (exec_a8bt != 0 && name != NULL && namelen == 10 &&
++	    strncmp(name, "bluetoothd", 10) == 0 && strnstr(env, "bth.dylib", size) == NULL) {
++		static int a8_btbth = -1;
++		vnode_t bvp = NULLVP;
++
++		if (a8_btbth < 0) {
++			int v = 1;
++
++			(void)PE_parse_boot_argn("a8btbth", &v, sizeof(v));
++			a8_btbth = v;
++		}
++		if (a8_btbth != 0 &&
++		    vnode_lookup(A8_BTH_LIBRARY, 0, &bvp, vfs_context_current()) == 0) {
++			size_t bthlen = strlen(A8_BTH_LIBRARY);
++
++			vnode_put(bvp);
++			if (used + 1 + bthlen < size) {
++				if (any) {
++					env[used++] = ':';
++				}
++				memcpy(env + used, A8_BTH_LIBRARY, bthlen);
++				used += bthlen;
++				env[used] = 0;
++				any = true;
++				printf("A8 BT: bluetoothd hook %s (a8bt=1)\n", A8_BTH_LIBRARY);
++			}
++		} else if (a8_btbth != 0) {
++			printf("A8 BT: %s missing, bluetoothd runs without its hook\n", A8_BTH_LIBRARY);
++		}
++	}
+ #endif
+ 	return any;
+ }
