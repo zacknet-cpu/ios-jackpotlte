@@ -1,0 +1,30 @@
+0303 (BT default): a8btchip and a8btlisten default to 0, the settings that passed on tries 70-73
+(pairing, connection and A2DP audio with a Sony WH-1000XM6), so a default boot needs only a8bt=1 and fits
+the 607-character boot-args limit. Boots without a8bt=1 are unchanged (the BT endpoint and bluetoothd stay off).
+
+diff --git a/bsd/dev/a5xelte_bt.c b/bsd/dev/a5xelte_bt.c
+index 5a77c4d..40f53a8 100644
+--- a/bsd/dev/a5xelte_bt.c
++++ b/bsd/dev/a5xelte_bt.c
+@@ -1626,7 +1626,7 @@ a5h4_start(void)
+ 
+ 	(void)PE_parse_boot_argn("a8btvendor", &v, sizeof(v));
+ 	a5h4.vendor_on = v != 0;
+-	v = 1;
++	v = 0;	/* 0303: full radio is the default once a8bt=1 (tries 70-73 PASS) */
+ 	(void)PE_parse_boot_argn("a8btlisten", &v, sizeof(v));
+ 	a5h4.listen_only = v != 0;
+ 	printf("A5XELTE BT: listen-only %s (a8btlisten)\n", a5h4.listen_only ? "ON: no inquiry, connect, "
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 249c193..4a3bafa 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6152,7 +6152,7 @@ exec_extract_strings(struct image_params *imgp)
+ 		 * this phone passes: the singleton stayed NULL and bluetoothd died reading
+ 		 * NULL+0x260 at 0x100274ec4 (tries 32 and 27). a8btchip=0 leaves it out.
+ 		 */
+-		int chip = 1;
++		int chip = 0;	/* 0303: the working setting (tries 70-73) is the default */
+ 		(void)PE_parse_boot_argn("a8btchip", &chip, sizeof(chip));
+ 		if (chip != 0) {
+ 			strlcpy(var, "BT_CHIP=ACI BT", sizeof(var));
