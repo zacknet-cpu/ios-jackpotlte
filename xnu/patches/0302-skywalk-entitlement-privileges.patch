@@ -1,0 +1,44 @@
+0302 (Skywalk/BT audio): a failed Skywalk privilege check is granted when the task holds the matching
+com.apple.private.skywalk.* entitlement (what AMFI does on a real phone); bluetoothd's AudioSkywalkPipe was refused
+and bluetoothd crashed when headphones connected. a8skyent=0 turns it off; every decision is logged.
+
+diff --git a/bsd/skywalk/core/skywalk.c b/bsd/skywalk/core/skywalk.c
+index bdf6a98..3d3238f 100644
+--- a/bsd/skywalk/core/skywalk.c
++++ b/bsd/skywalk/core/skywalk.c
+@@ -570,6 +570,35 @@ sk_priv_chk(proc_t p, kauth_cred_t cred, int priv)
+ 		}
+ #endif /* SK_LOG */
+ 
++#if defined(JACKPOTLTE)
++		/*
++		 * 0302: on this port no AMFI policy turns entitlements into Skywalk
++		 * privileges, so bluetoothd's AudioSkywalkPipe (user pipe nexus) was
++		 * refused (EPERM, kprintf "nxprov_create ... e: 1") and bluetoothd crashed
++		 * on the missing pipe as soon as headphones connected (try 72). Grant the
++		 * privilege exactly when the task holds the matching entitlement, as AMFI
++		 * would. a8skyent=0 keeps the plain check.
++		 */
++		{
++			static int a8_skyent = -1;
++			if (a8_skyent < 0) {
++				int v = 1;
++				(void)PE_parse_boot_argn("a8skyent", &v, sizeof(v));
++				a8_skyent = v;
++			}
++			if (a8_skyent && strcmp(pstr, "unknown") != 0) {
++				extern boolean_t IOTaskHasEntitlement(task_t, const char *);
++				task_t t = (p != PROC_NULL) ? proc_task(p) : current_task();
++				boolean_t has = (t != TASK_NULL) && IOTaskHasEntitlement(t, pstr);
++				printf("A8 SKYWALK: %s(%d) privilege %d (%s): %s\n",
++				    sk_proc_name_address(p), sk_proc_pid(p), priv, pstr,
++				    has ? "entitled, granted" : "not entitled, refused");
++				if (has) {
++					ret = 0;
++				}
++			}
++		}
++#endif /* JACKPOTLTE */
+ 		/* ignore privilege check failures if requested */
+ 		if (!__priv_check) {
+ 			ret = 0;
